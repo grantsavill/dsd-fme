@@ -20,6 +20,146 @@
 char mbeversionstr[25]; //MBElib version string
 static unsigned long long int edacs_channel_tree[33][6];
 
+static void
+t3_disp_add_chan (uint16_t * chans, int * cnt, uint16_t ch)
+{
+  if (ch == 0 || ch >= 0xFFE)
+    return;
+  for (int i = 0; i < *cnt; i++)
+  {
+    if (chans[i] == ch)
+      return;
+  }
+  if (*cnt >= 31)
+    return;
+  int ins = 0;
+  while (ins < *cnt && chans[ins] < ch)
+    ins++;
+  for (int i = *cnt; i > ins; i--)
+    chans[i] = chans[i - 1];
+  chans[ins] = ch;
+  (*cnt)++;
+}
+
+static void
+ncurses_format_slot_col (const char * src, char * dst, size_t dst_sz, int width)
+{
+  if (dst == NULL || dst_sz == 0)
+    return;
+  dst[0] = '\0';
+  if (src == NULL || src[0] == '\0' || width <= 0)
+    return;
+  if ((size_t)width >= dst_sz)
+    width = (int)dst_sz - 1;
+  size_t len = strlen (src);
+  if ((int)len <= width)
+  {
+    memcpy (dst, src, len + 1);
+    return;
+  }
+  if (width <= 2)
+  {
+    memcpy (dst, src, (size_t)width);
+    dst[width] = '\0';
+    return;
+  }
+  int cut = width - 2;
+  while (cut > 0 && src[cut - 1] == ' ')
+    cut--;
+  memcpy (dst, src, (size_t)cut);
+  dst[cut] = '.';
+  dst[cut + 1] = '.';
+  dst[cut + 2] = '\0';
+}
+
+static int
+ncurses_format_dmr_local_slot (const dsd_state * state, const dsd_opts * dmr_fmt_opts,
+                               int ts, char * dst, size_t dst_sz)
+{
+  if (state == NULL || dst == NULL || dst_sz == 0)
+    return 0;
+  dst[0] = '\0';
+  if (state->carrier != 1)
+    return 0;
+  uint8_t burst = (ts == 0) ? state->dmrburstL : state->dmrburstR;
+  int tg_signed = (ts == 0) ? state->lasttg : state->lasttgR;
+  if (tg_signed <= 0)
+    return 0;
+  int is_active_burst = (burst == 16 || burst == 0 || burst == 1 || burst == 2 ||
+                         state->dmr_hangtime[ts] != 0);
+  if (!is_active_burst)
+    return 0;
+
+  uint32_t tg = (uint32_t)tg_signed;
+  const char * kind = "Grp";
+  if (strstr (state->call_string[ts], "Broadcast") != NULL)
+    kind = "Bcast";
+  else if (state->gi[ts] == 1 || strstr (state->call_string[ts], "Private") != NULL)
+    kind = "Priv";
+
+  const char * alias = NULL;
+  for (int g = 0; g < state->group_tally; g++)
+  {
+    if (state->group_array[g].groupNumber == (unsigned long)tg &&
+        state->group_array[g].groupName[0] != '\0')
+    {
+      alias = state->group_array[g].groupName;
+      break;
+    }
+  }
+
+  char tgt_buf[16];
+  const char * id_str = dmr_format_id (dmr_fmt_opts, tg, tgt_buf, sizeof(tgt_buf), 0);
+  if (alias != NULL)
+    snprintf (dst, dst_sz, "%s %s %.64s", kind, id_str, alias);
+  else
+    snprintf (dst, dst_sz, "%s %s", kind, id_str);
+  return 1;
+}
+
+static int
+ncurses_is_bare_dmr_slot_entry (const char * s)
+{
+  if (s == NULL || s[0] == '\0')
+    return 0;
+  return (strncmp (s, "Grp ", 4) == 0 ||
+          strcmp (s, "Grp") == 0 ||
+          strncmp (s, "Priv ", 5) == 0 ||
+          strncmp (s, "Bcast ", 6) == 0 ||
+          strncmp (s, "Data ", 5) == 0 ||
+          strncmp (s, "Duplex ", 7) == 0 ||
+          strcmp (s, "P/D") == 0);
+}
+
+static struct timespec s_bp_start[2] = {{0, 0}, {0, 0}};
+static uint8_t s_bp_active[2] = {0, 0};
+static int s_bp_tg[2] = {0, 0};
+
+static int
+ncurses_bp_ready (int slot, int bp_cond, int tg)
+{
+  slot &= 1;
+  if (!bp_cond)
+  {
+    s_bp_active[slot] = 0;
+    s_bp_tg[slot] = 0;
+    return 0;
+  }
+  struct timespec now;
+  if (clock_gettime (CLOCK_MONOTONIC, &now) != 0)
+    return 1;
+  if (!s_bp_active[slot] || s_bp_tg[slot] != tg)
+  {
+    s_bp_active[slot] = 1;
+    s_bp_tg[slot] = tg;
+    s_bp_start[slot] = now;
+    return 0;
+  }
+  long elapsed_ms = (now.tv_sec - s_bp_start[slot].tv_sec) * 1000L
+                  + (now.tv_nsec - s_bp_start[slot].tv_nsec) / 1000000L;
+  return (elapsed_ms >= 1500) ? 1 : 0;
+}
+
 char * FM_bannerN[9] = {
   "                                                         ",
   " ██████╗  ██████╗██████╗     ███████╗███╗   ███╗███████╗ ",
@@ -68,6 +208,35 @@ char * DMRBusrtTypes[32] = {
 
 };
 
+static int
+ncurses_print_slot_call_string (dsd_state * state, int slot, int lls, time_t now)
+{
+  uint8_t burst = (slot == 0) ? state->dmrburstL : state->dmrburstR;
+  int tg  = (slot == 0) ? state->lasttg  : state->lasttgR;
+  int src = (slot == 0) ? state->lastsrc : state->lastsrcR;
+  if (state->carrier == 1 && lls > 1 && lls < 30 &&
+      burst == 3 && tg == 0 && src == 0 &&
+      state->call_string[slot][0] == ' ' && state->call_string[slot][1] == ' ' &&
+      state->dmr_t3_aloha_valid &&
+      state->dmr_t3_syscode != 0 &&
+      state->dmr_t3_aloha_syscode == state->dmr_t3_syscode &&
+      state->dmr_t3_aloha_par[slot] >= 1 && state->dmr_t3_aloha_par[slot] <= 3 &&
+      (now - state->dmr_t3_aloha_slot_time[slot]) <= 3)
+  {
+    const char * cat = (state->dmr_t3_aloha_par[slot] == 1) ? "A" :
+                       (state->dmr_t3_aloha_par[slot] == 2) ? "B" : "AB";
+    char buf[24];
+    snprintf (buf, sizeof(buf), " Control  Cat: %s", cat);
+    printw ("%-21s | ", buf);
+    return 1;
+  }
+  else
+  {
+    printw ("%s | ", state->call_string[slot]);
+    return 0;
+  }
+}
+
 void ncursesOpen (dsd_opts * opts, dsd_state * state)
 {
 
@@ -105,13 +274,68 @@ void ncursesOpen (dsd_opts * opts, dsd_state * state)
 
   noecho();
   cbreak();
+  curs_set(0);
 
   //initialize this
   memset (edacs_channel_tree, 0, sizeof(edacs_channel_tree));
 
+  git_start_upstream_check();
+
 }
 
 static int lls = -1;
+
+#define DMR_DATA_TEXT_TIMEOUT 4
+
+static void
+ncurses_expire_dmr_data_text (dsd_state * state, int lls_val)
+{
+  static char   s_last_text[2][600];
+  static time_t s_last_time[2] = {0, 0};
+
+  if (!(lls_val == 0 || lls_val == 1 || lls_val == 10 || lls_val == 11 || lls_val == 12 ||
+        lls_val == 13 || (lls_val >= 32 && lls_val <= 36)))
+    return;
+
+  time_t now = time(NULL);
+  for (int slot = 0; slot < 2; slot++)
+  {
+    int burst = (slot == 0) ? state->dmrburstL : state->dmrburstR;
+
+    if (state->dmr_lrrp_gps[slot][0] == '\0')
+    {
+      s_last_text[slot][0] = '\0';
+      s_last_time[slot] = 0;
+      continue;
+    }
+
+    // Clear immediately if voice starts on this slot so stale data text doesn't return afterward
+    if (burst == 16 || burst == 21 || burst == 26 || burst == 27)
+    {
+      state->dmr_lrrp_gps[slot][0] = '\0';
+      s_last_text[slot][0] = '\0';
+      s_last_time[slot] = 0;
+      continue;
+    }
+
+    int is_data_burst = (burst == 6 || burst == 7 || burst == 8 || burst == 10);
+    if (strncmp (state->dmr_lrrp_gps[slot], s_last_text[slot], sizeof(s_last_text[slot]) - 1) != 0)
+    {
+      snprintf (s_last_text[slot], sizeof(s_last_text[slot]), "%.599s", state->dmr_lrrp_gps[slot]);
+      s_last_time[slot] = now;
+    }
+    else if (is_data_burst || s_last_time[slot] == 0)
+    {
+      s_last_time[slot] = now;
+    }
+    else if ((now - s_last_time[slot]) >= DMR_DATA_TEXT_TIMEOUT)
+    {
+      state->dmr_lrrp_gps[slot][0] = '\0';
+      s_last_text[slot][0] = '\0';
+      s_last_time[slot] = 0;
+    }
+  }
+}
 
 void
 ncursesPrinter (dsd_opts * opts, dsd_state * state)
@@ -121,17 +345,23 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
   int c = 0;
   int i = 0;
 
+  int has_key = 0;
   if (opts->audio_in_type != 1) //can't run getch/menu when using STDIN -
   {
     timeout(0);  //
     c = getch(); //
+    has_key = (c != ERR);
   }
 
   //Variable reset/set section
 
   //set lls sync types
-  if (state->synctype >= 0)
+  if (opts->frame_aprs == 1)
+    lls = 44;
+  else if (state->synctype >= 0)
     lls = state->synctype;
+  else if (lls == 44)
+    lls = -1;
 
   //EDACS Channel Tree
   if ( (lls == 14 || lls == 15 || lls == 37 || lls == 38) && state->carrier == 1)
@@ -172,12 +402,30 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
 
   }
 
+  ncurses_expire_dmr_data_text (state, lls);
+
+  //Pace full-screen redraws to ~13 Hz to prevent terminal flicker unless handling a key press
+  static struct timespec s_last_draw = {0, 0};
+  struct timespec now_ts;
+  if (!has_key && s_last_draw.tv_sec != 0 && clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0)
+  {
+    long elapsed_ms = (now_ts.tv_sec - s_last_draw.tv_sec) * 1000L
+                    + (now_ts.tv_nsec - s_last_draw.tv_nsec) / 1000000L;
+    if (elapsed_ms >= 0 && elapsed_ms < 75)
+      return;
+  }
+
   //Start Printing Section
   erase();
+  int out_of_sync = git_is_upstream_out_of_sync();
   if (opts->ncurses_compact == 1)
   {
     printw ("------------------------------------------------------------------------------\n");
-    printw ("| Digital Speech Decoder: Florida Man Edition - AW %s \n", GIT_TAG);
+    printw ("| Digital Speech Decoder: Florida Man Edition - AW ");
+    if (out_of_sync) attron(COLOR_PAIR(2));
+    printw ("%s", GIT_TAG);
+    if (out_of_sync) attroff(COLOR_PAIR(2));
+    printw ("\n");
     printw ("------------------------------------------------------------------------------\n");
   }
   if (opts->ncurses_compact == 0)
@@ -198,8 +446,22 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       #else
       if (i == 5) printw (" %s ", "AW ");
       #endif
-      if (i == 6) printw (" %s \n", GIT_TAG);
-      else printw ("\n");
+      if (i == 6)
+      {
+        printw (" ");
+        if (out_of_sync)
+        {
+          attroff(COLOR_PAIR(6));
+          attron(COLOR_PAIR(2));
+        }
+        printw ("%s", GIT_TAG);
+        if (out_of_sync)
+        {
+          attroff(COLOR_PAIR(2));
+          attron(COLOR_PAIR(6));
+        }
+      }
+      printw ("\n");
     }
     attroff(COLOR_PAIR(6)); //6
     attron(COLOR_PAIR(4));
@@ -273,6 +535,12 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
     printw (" FRQ: %i;", opts->rtlsdr_center_freq);
     if (opts->rtl_udp_port != 0) printw ("\n| External RTL Tuning on UDP Port: %i", opts->rtl_udp_port);
     printw ("\n");
+  }
+
+  if (opts->audio_gain == 0 && ambe_hw_is_active())
+  {
+    state->aout_gain  = 25.0f;
+    state->aout_gainR = 25.0f;
   }
 
   if (opts->audio_out_type == 0 && opts->analog_only == 0)
@@ -524,68 +792,143 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
   }
   if (state->forced_alg_id == 0x16) printw ("| Forcing Key Priority -- TYT 16-bit Key: %04llX \n", state->H);
 
+  if (opts->dmr_mpt_id == 1)
+    printw ("| DMR ID Format: Prefix-Ident (MPT1327) [I to toggle]\n");
+
   if (opts->scanner_mode == 1)
   {
     printw ("| Scan Mode: ");
     if (state->lcn_freq_roll != 0)
-      printw (" Frequency: %.06lf Mhz", (double)state->trunk_lcn_freq[state->lcn_freq_roll-1]/1000000);
+      printw (" Freq: %.06lf MHz", (double)state->trunk_lcn_freq[state->lcn_freq_roll-1]/1000000);
     printw (" Speed: %.02lf sec \n", opts->trunk_hangtime);  //not sure values less than 1 make a difference, may be system/environment dependent
   }
 
   if (opts->reverse_mute == 1) printw ("| Reverse Mute - Muting Unencrypted Voice\n");
   // if (opts->call_alert == 1)   printw ("| Call Alert Tone Enabled\n");
 
+  dmr_lcn_finder_print_status_bar(opts, state);
+  dmr_cc_scan_print_status_bar(opts, state);
 
   printw ("------------------------------------------------------------------------------\n");
   attroff(COLOR_PAIR(4));
 
+  int filter_mismatch = 0;
+  if (lls == 10 || lls == 11 || lls == 12 || lls == 13 || lls == 32 || lls == 33 || lls == 34 || opts->frame_dmr == 1)
+  {
+    if (state->dmr_color_code > 15)
+    {
+      filter_mismatch = 1;
+    }
+    else if (opts->dmr_cc_filter >= 0 && opts->dmr_cc_filter <= 15 &&
+             (int)state->dmr_color_code != opts->dmr_cc_filter)
+    {
+      filter_mismatch = 1;
+    }
+  }
+  if (opts->nxdn_ran_filter >= 0 && opts->nxdn_ran_filter <= 63 &&
+      (lls == 28 || lls == 29 || opts->frame_nxdn48 == 1 || opts->frame_nxdn96 == 1) &&
+      ((int)state->nxdn_last_ran < 0 || (int)state->nxdn_last_ran > 63 ||
+       (int)state->nxdn_last_ran != opts->nxdn_ran_filter))
+  {
+    filter_mismatch = 1;
+  }
+  if (opts->p25_nac_filter >= 0 && opts->p25_nac_filter <= 0xFFF &&
+      (lls == 0 || lls == 1 || lls == 35 || lls == 36 || opts->frame_p25p1 == 1 || opts->frame_p25p2 == 1))
+  {
+    int cur_p25_nac = (lls == 35 || lls == 36 || state->nac == 0) ? (int)state->p2_cc : (int)state->nac;
+    if (cur_p25_nac == 0 || cur_p25_nac != opts->p25_nac_filter)
+    {
+      filter_mismatch = 1;
+    }
+  }
+  if (opts->tetra_cc_filter >= 0 && opts->tetra_cc_filter <= 63 &&
+      (lls == 41 || lls == 42 || lls == 43 || opts->frame_tetra == 1) &&
+      (!state->tetra_scramb_valid || (int)state->tetra_colour_code != opts->tetra_cc_filter))
+  {
+    filter_mismatch = 1;
+  }
+  int carrier_color = (state->carrier == 1 && !filter_mismatch) ? 3 : 6;
+
   if (state->carrier == 1)
   {
-    attron(COLOR_PAIR(3));
+    attron(COLOR_PAIR(carrier_color));
     level = (int) state->max / 164; //only update on carrier present
+    if (opts->frame_aprs == 1) level = (int) state->aprs_peak / 164;
     if (opts->mod_qpsk == 1) level = (int) state->max / 328; //test values here
     if (opts->audio_in_type == 4) level = 50; //hard set when reading symbol bin files, otherwise, it will just be near zero
     if (level > 100) level = 100; //cap max at 100 to prevent it going over
+    if (level < 0) level = 0;
+  }
+  else if (opts->frame_aprs == 1 && state->aprs_peak > 0)
+  {
+    level = (int) state->aprs_peak / 164;
+    if (level > 100) level = 100;
+    if (level < 0) level = 0;
   }
   else level = 0;
 
   printw ("--Audio Decode----------------------------------------------------------------\n");
   printw ("| Demod/Rate:  ");
-  if (opts->mod_qpsk == 1) printw ("[QPSK]");
-  if (opts->mod_c4fm == 1) printw ("[C4FM]");
-  if (opts->mod_gfsk == 1) printw ("[GFSK]");
-  printw ( "[%d] \n", (48000*opts->wav_interpolator)/state->samplesPerSymbol);
-  printw ("| Decoding:    [%s] ", opts->output_name);
-  if (opts->aggressive_framesync == 0) printw ("CRC/(RAS) ");
+  if (opts->frame_aprs == 1)
+  {
+    printw ("[AFSK][%d] \n", (state->aprs_baud > 0) ? state->aprs_baud : 1200);
+  }
+  else
+  {
+    if (opts->mod_qpsk == 1) printw ("[QPSK]");
+    if (opts->mod_c4fm == 1) printw ("[C4FM]");
+    if (opts->mod_gfsk == 1) printw ("[GFSK]");
+    if (opts->frame_tetra == 1) printw ("[18000] \n");
+    else printw ( "[%d] \n", (48000*opts->wav_interpolator)/state->samplesPerSymbol);
+  }
+  printw ("| Decoding:    [%s]", opts->output_name);
+  if (opts->frame_tetra == 1) printw ("[%s]", tetra_voice_codec_available() ? "ACELP" : "Data Only");
+  else if (opts->frame_aprs == 1) printw ("[AX.25 Packet]");
+  else if (opts->frame_m17 == 0 && opts->analog_only == 0) printw ("[%s]", ambe_hw_status_str());
+  if (opts->aggressive_framesync == 0 && opts->frame_aprs == 0) printw ("[CRC/(RAS)]");
+  if (opts->dmr_cc_filter >= 0 && opts->dmr_cc_filter <= 15 && opts->frame_dmr == 1) printw ("[DCC Filter: %02d]", opts->dmr_cc_filter);
+  if (opts->nxdn_ran_filter >= 0 && opts->nxdn_ran_filter <= 63 && (opts->frame_nxdn48 == 1 || opts->frame_nxdn96 == 1)) printw ("[RAN Filter: %02d]", opts->nxdn_ran_filter);
+  if (opts->p25_nac_filter >= 0 && opts->p25_nac_filter <= 0xFFF && (opts->frame_p25p1 == 1 || opts->frame_p25p2 == 1)) printw ("[NAC Filter: %03X]", opts->p25_nac_filter);
+  if (opts->tetra_cc_filter >= 0 && opts->tetra_cc_filter <= 63 && opts->frame_tetra == 1) printw ("[TCC Filter: %02d]", opts->tetra_cc_filter);
   //debug -- troubleshoot voice tuning after grant on DMR CC, subsequent grant may not tune because tuner isn't available
-  if (opts->p25_trunk == 1 && opts->p25_is_tuned == 1) printw ("Tuner Locked    ");
-  if (opts->p25_trunk == 1 && opts->p25_is_tuned == 0) printw ("Tuner Available ");
+  if (opts->p25_trunk == 1 && opts->p25_is_tuned == 1) printw ("[Tuner Locked]");
+  if (opts->p25_trunk == 1 && opts->p25_is_tuned == 0) printw ("[Tuner Available]");
   printw ("\n");
   printw ("| In Level:    [%02d%%] \n", level);
 
-  if (opts->dmr_stereo == 0)
+  if (opts->dmr_stereo == 0 && opts->frame_tetra == 0 && opts->frame_aprs == 0)
   {
-    printw ("| Voice Error: [%X][%X]", state->errs&0xF, state->errs2&0xF);
+    float ber0 = ambe_hw_get_slot_ber(0);
+    const char *st0 = ambe_hw_slot_status_str(0);
+    printw ("| Voice Error: [%.1f%%]", ber0);
     if (opts->slot1_on == 0) printw (" OFF");
     if (opts->slot1_on == 1) printw (" ON");
+    if (st0[0] != 0) printw (" %s", st0);
     printw ("\n");
   }
 
-  if (opts->dmr_stereo == 1)
+  if (opts->dmr_stereo == 1 && opts->frame_tetra == 0 && opts->frame_aprs == 0)
   {
-    printw ("| Voice Error: [%X][%X] Slot 1 (1)", state->errs&0xF, state->errs2&0xF);
+    float ber0 = ambe_hw_get_slot_ber(0);
+    float ber1 = ambe_hw_get_slot_ber(1);
+    const char *st0 = ambe_hw_slot_status_str(0);
+    const char *st1 = ambe_hw_slot_status_str(1);
+
+    printw ("| Voice Error: [%.1f%%] Slot 1 (1)", ber0);
     if (opts->slot1_on == 0) printw (" OFF");
     if (opts->slot1_on == 1) printw (" ON");
+    if (st0[0] != 0) printw (" %s", st0);
     if (opts->slot_preference == 0) printw (" *Preferred (3)");
     printw ("\n");
-    printw ("| Voice Error: [%X][%X] Slot 2 (2)", state->errsR&0xF, state->errs2R&0xF);
+
+    printw ("| Voice Error: [%.1f%%] Slot 2 (2)", ber1);
     if (opts->slot2_on == 0) printw (" OFF");
     if (opts->slot2_on == 1) printw (" ON");
+    if (st1[0] != 0) printw (" %s", st1);
     if (opts->slot_preference == 1) printw (" *Preferred (3)");
     printw ("\n");
   }
   printw ("------------------------------------------------------------------------------\n");
-
   printw ("--Call Info-------------------------------------------------------------------\n");
 
   //DSTAR
@@ -603,6 +946,169 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
     printw ("\n");
     printw ("| DATA: %s", state->dstar_gps);
     printw ("\n");
+  }
+
+  //TETRA
+  if ((lls == 41 || lls == 42 || lls == 43) && state->carrier == 1 && state->tetra_mode == 2)
+  {
+    printw ("| TETRA - TMO Uplink (Mobile Station)\n");
+    if (state->tetra_call_type[0] != '\0')
+      printw ("| Burst: %s\n", state->tetra_call_type);
+  }
+  else if ((lls == 41 || lls == 42 || lls == 43) && state->carrier == 1 && state->tetra_mode == 1)
+  {
+    int is_enc = (state->tetra_enc || state->tetra_aie_enc || state->tetra_sec_class >= 2) ? 1 : 0;
+    const char *tea_str = tetra_get_tea_name(state, is_enc);
+    const char *comm_str = (state->tetra_dmo_comm_type == 1) ? "DM-REP" :
+                           (state->tetra_dmo_comm_type == 2) ? "DM-GATE" :
+                           (state->tetra_dmo_comm_type == 3) ? "DM-REP/GATE" : "Direct MS-MS";
+
+    if (is_enc)
+    {
+      printw ("| TETRA DMO (%s) - MCC: %u; MNC: %u; Encrypted (%s)\n",
+              comm_str, state->tetra_mcc, state->tetra_mnc, tea_str);
+      if (state->tetra_matched_key_len > 0 && state->tetra_matched_key_str[0] != '\0')
+        printw ("| Key: %s\n", state->tetra_matched_key_str);
+    }
+    else
+    {
+      printw ("| TETRA DMO (%s) - MCC: %u; MNC: %u; Clear\n",
+              comm_str, state->tetra_mcc, state->tetra_mnc);
+    }
+
+    if (state->tetra_call_type[0] != '\0' || state->tetra_last_tg != 0 || state->tetra_last_src != 0)
+    {
+      printw ("| Call: %s", state->tetra_call_type[0] ? state->tetra_call_type : "Active");
+      if (state->tetra_last_tg != 0)
+        printw ("; TGT: %u", state->tetra_last_tg);
+      if (state->tetra_last_src != 0)
+        printw ("; SRC: %u", state->tetra_last_src);
+      printw ("\n");
+    }
+    else
+    {
+      printw ("| Call: Idle\n");
+    }
+    if (state->tetra_sds_str[0] != 0)
+      printw ("| SDS: %.71s\n", state->tetra_sds_str);
+    if (state->tetra_lip_str[0] != 0)
+      printw ("| LIP: %.71s\n", state->tetra_lip_str);
+  }
+  else if ((lls == 41 || lls == 42 || lls == 43) && state->carrier == 1 && state->tetra_scramb_valid == 1 && !filter_mismatch)
+  {
+    int is_enc = (state->tetra_enc || state->tetra_aie_enc || state->tetra_sec_class >= 2) ? 1 : 0;
+    const char *tea_str = tetra_get_tea_name(state, is_enc);
+
+    if (is_enc)
+    {
+      const char *sc_str = (state->tetra_sec_class == 2) ? "SC2-SCK" :
+                           (state->tetra_sec_class == 3) ? "SC3-DCK" : "SC2/3";
+      printw ("| TETRA - MCC: %u; MNC: %u; LA: %u; CC: %02u; Encrypted (%s, %s)\n",
+              state->tetra_mcc, state->tetra_mnc, state->tetra_la, state->tetra_colour_code, tea_str, sc_str);
+      if (state->tetra_matched_key_len > 0 && state->tetra_matched_key_str[0] != '\0')
+        printw ("| Key: %s\n", state->tetra_matched_key_str);
+    }
+    else
+      printw ("| TETRA - MCC: %u; MNC: %u; LA: %u; CC: %02u; Clear (SC1)\n",
+              state->tetra_mcc, state->tetra_mnc, state->tetra_la, state->tetra_colour_code);
+    if (state->tetra_dl_freq_mhz > 0.0)
+      printw ("| Main Carrier: %.06lf MHz (%u)\n", state->tetra_dl_freq_mhz, state->tetra_main_carrier);
+    else
+      printw ("| Main Carrier: ---.------ MHz\n");
+    for (int s = 0; s < 4; s++)
+    {
+      uint8_t tn = (uint8_t)(s + 1);
+      if (state->tetra_ts_type[s][0] != '\0')
+      {
+        printw ("| TN %u: %s", tn, state->tetra_ts_type[s]);
+        if (state->tetra_ts_tg[s] != 0)
+          printw ("; TGT: %u", state->tetra_ts_tg[s]);
+        if (state->tetra_ts_src[s] != 0)
+          printw ("; SRC: %u", state->tetra_ts_src[s]);
+
+        if (state->tetra_ts_usage[s] > 3 && state->tetra_voice_slot != 0 && state->tetra_voice_slot != tn)
+          printw (" [Busy]");
+        printw ("\n");
+      }
+      else if (state->tetra_ts_usage[s] == 2)
+      {
+        printw ("| TN %u: Control (MCCH)\n", tn);
+      }
+      else if (state->tetra_ts_usage[s] == 1 || state->tetra_ts_usage[s] == 3)
+      {
+        printw ("| TN %u: Signalling (SCH)\n", tn);
+      }
+      else
+      {
+        printw ("| TN %u: Idle\n", tn);
+      }
+    }
+    if (state->tetra_lip_str[0] != 0)
+      printw ("| LIP: %.71s\n", state->tetra_lip_str);
+    if (state->tetra_nc_count > 0)
+    {
+      for (uint8_t i = 0; i < state->tetra_nc_count; i++)
+      {
+        if (i == 0)
+          printw ("| Cell Neighbours: ");
+        else if (i % 2 == 0)
+          printw ("\n|                  ");
+        else
+          printw ("; ");
+        if (state->tetra_nc_freqs[i] > 0.0)
+          printw ("%.06lf MHz (%u)", state->tetra_nc_freqs[i], state->tetra_nc_carriers[i]);
+        else
+          printw ("(%u)", state->tetra_nc_carriers[i]);
+      }
+      printw ("\n");
+    }
+    else
+    {
+      printw ("| Cell Neighbours: None\n");
+    }
+  }
+
+  //APRS
+  if (lls == 44 || opts->frame_aprs == 1)
+  {
+    printw ("| APRS (%d bps) - Packets Decoded: %u\n",
+            (state->aprs_baud > 0) ? state->aprs_baud : 1200, state->aprs_pkt_count);
+    if (state->aprs_src[0] != '\0')
+    {
+      printw ("| FROM: %-9s (%08u)  TO: %-9s", state->aprs_src, state->aprs_src_id, state->aprs_dst);
+      if (state->aprs_path[0] != '\0')
+        printw ("  VIA: %.26s", state->aprs_path);
+      printw ("\n");
+      printw ("| TYPE: %-10s", state->aprs_type);
+      if (state->aprs_symbol[0] != '\0')
+        printw ("  SYM: %s (%s)", state->aprs_symbol, state->aprs_symbol_desc);
+      printw ("\n");
+      if (state->aprs_has_pos)
+      {
+        printw ("| GPS:  %.5f %c, %.5f %c",
+                (state->aprs_lat >= 0.0) ? state->aprs_lat : -state->aprs_lat,
+                (state->aprs_lat >= 0.0) ? 'N' : 'S',
+                (state->aprs_lon >= 0.0) ? state->aprs_lon : -state->aprs_lon,
+                (state->aprs_lon >= 0.0) ? 'E' : 'W');
+        if (state->aprs_speed_kmh > 0.0 || state->aprs_course >= 0)
+        {
+          printw ("  SPD: %.1f km/h", state->aprs_speed_kmh);
+          if (state->aprs_course >= 0)
+            printw ("  CSE: %03d", state->aprs_course);
+        }
+        if (state->aprs_has_alt)
+          printw ("  ALT: %.0f m", state->aprs_altitude_m);
+        printw ("\n");
+      }
+      if (state->aprs_wx_str[0] != '\0')
+        printw ("| WX:   %.68s\n", state->aprs_wx_str);
+      if (state->aprs_comment[0] != '\0')
+        printw ("| INFO: %.68s\n", state->aprs_comment);
+    }
+    else
+    {
+      printw ("| Waiting for AX.25 / APRS packet...\n");
+    }
   }
 
   //M17
@@ -774,7 +1280,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         if (idas == 1) printw ("Monitoring RTCH2 Channel"); //Idas RTCH2 Channel
         if (state->p25_cc_freq != 0)
         {
-          printw (" - Frequency: %.06lf Mhz ", (double)state->p25_cc_freq/1000000);
+          printw (" - Freq: %.06lf MHz ", (double)state->p25_cc_freq/1000000);
         }
       }
       else if (opts->p25_is_tuned == 1)
@@ -783,7 +1289,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         if (idas == 1) printw ("Monitoring RTCH2 Channel"); //Idas RTCH2
         if (state->p25_vc_freq[0] != 0)
         {
-          printw (" - Frequency: %.06lf Mhz ", (double)state->p25_vc_freq[0]/1000000);
+          printw (" - Freq: %.06lf MHz ", (double)state->p25_vc_freq[0]/1000000);
         }
       }
 
@@ -833,7 +1339,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       }
       if (state->carrier == 1)
       {
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
     }
 
@@ -852,13 +1358,13 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       if (state->R == 0) attron(COLOR_PAIR(2));
       printw ("Scrambler ");
       if (state->R == 0) attroff(COLOR_PAIR(2));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
       if (state->R != 0)
       {
         attron(COLOR_PAIR(1));
         printw ("Seed: %04llX ", state->payload_miN);
         printw ("Key: %05lld ", state->R );
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
     }
     if (state->nxdn_cipher_type == 0x2 && state->carrier == 1)
@@ -869,7 +1375,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       printw ("DES1 ");
       if (state->R != 0) printw ("Key: %016llX ", state->R);
       attroff(COLOR_PAIR(2));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->nxdn_cipher_type == 0x3 && state->carrier == 1)
     {
@@ -879,14 +1385,14 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       printw ("AES-256 ");
       if (state->aes_key_loaded[0] == 1) printw ("KS: %016llX", state->A4[0]);
       attroff(COLOR_PAIR(2));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->nxdn_cipher_type > 0x3 && state->carrier == 1)
     {
       attron(COLOR_PAIR(2));
       printw ("Unknown Encryption ");
       attroff(COLOR_PAIR(2));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
     //Active Trunking Channels (NXDN and IDAS)
@@ -902,7 +1408,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         if (state->active_channel[i] != 0) printw ("%s", state->active_channel[i]);
       }
 
-      if (state->carrier == 1) attron(COLOR_PAIR(3));
+      if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
       else attroff(COLOR_PAIR(4));
     }
 
@@ -916,47 +1422,145 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
   if (  lls == 0 || lls == 1 || lls == 12 || lls == 13 || lls == 10 ||
         lls == 11 || lls == 32 || lls == 33 || lls == 34 || lls == 35 || lls == 36)
   {
+    const dsd_opts * dmr_fmt_opts = (lls != 0 && lls != 1 && lls != 35 && lls != 36 &&
+                                     strcmp(state->dmr_branding_sub, "Cap+ ") != 0 &&
+                                     strcmp(state->dmr_branding_sub, "XPT ") != 0 &&
+                                     state->dmr_rest_channel <= 0) ? opts : NULL;
     printw ("| ");
     if (lls > 1 && lls < 30)
     {
-      printw ("DMR BS - DCC: %02i; ", state->dmr_color_code);
+      if (state->dmr_color_code <= 15)
+        printw ("DMR BS - DCC: %02i; ", state->dmr_color_code);
+      else
+        printw ("DMR BS - DCC: --; ");
       // printw ("%s %s", state->dmr_branding, state->dmr_branding_sub);
-      printw ("%s ", state->dmr_branding);
-      printw ("%s", state->dmr_branding_sub);
+      if (state->dmr_branding[0] != 0)
+        printw ("%s ", state->dmr_branding);
+      if (strcmp(state->dmr_branding_sub, "Cap+ ") == 0)
+        printw ("Cap+; ");
+      else
+        printw ("%s", state->dmr_branding_sub);
       printw ("%s", state->dmr_site_parms); //site id, net id, etc
       if (state->dmr_rest_channel > 0)
       {
-        printw ("Rest LSN: %02d; ", state->dmr_rest_channel);
-        if (state->trunk_chan_map[state->dmr_rest_channel] != 0)
+        if (opts->p25_trunk == 1 && opts->dmr_cc_scan == 0 && state->trunk_chan_map[state->dmr_rest_channel] != 0)
         {
-          printw ("Freq: %.06lf Mhz", (double)state->trunk_chan_map[state->dmr_rest_channel]/1000000);
+          printw ("%.06lf MHz ", (double)state->trunk_chan_map[state->dmr_rest_channel]/1000000);
         }
       }
-      else if (state->p25_cc_freq != 0)
+      else
       {
-        printw ("Freq: %.06lf MHz ", (double)state->p25_cc_freq/1000000);
+        int cc_lpcn = trunk_get_t3_cc_lpcn(state);
+        if (opts->p25_trunk == 1 && opts->dmr_cc_scan == 0 && state->p25_cc_freq != 0)
+        {
+          printw ("%.06lf MHz", (double)state->p25_cc_freq/1000000);
+          if (cc_lpcn > 0)
+            printw ("; ");
+          else
+            printw (" ");
+        }
+        if (cc_lpcn > 0)
+          printw ("LPCN: %d ", cc_lpcn);
       }
 
       if (state->dmr_is_ras == 1)
-        printw ("{RAS} ");
+      {
+        if (state->ras_effective_key == 0 && state->carrier == 1 && !filter_mismatch)
+        {
+          attron(COLOR_PAIR(1));
+          printw ("[RAS]");
+          attroff(COLOR_PAIR(1));
+          attron(COLOR_PAIR(carrier_color));
+        }
+        else
+          printw ("[RAS]");
+      }
+
+      dmr_t3_active_expire (opts, state, time(NULL));
+
+      if (state->dmr_t3_aloha_valid &&
+          (opts->dmr_cc_scan == 1 ||
+           (state->dmr_t3_syscode != 0 && state->dmr_t3_aloha_syscode == state->dmr_t3_syscode)))
+      {
+        printw ("\n|        | Ver: %u; %s; ",
+                state->dmr_t3_aloha_ver,
+                state->dmr_t3_aloha_active ? "Networked" : "Isolated");
+        if (state->dmr_t3_aloha_reg)
+          printw ("Registration req'd; ");
+        printw ("%s; %s",
+                state->dmr_t3_aloha_sync ? "Synced TS" : "Unsynced TS",
+                state->dmr_t3_aloha_offset ? "Offset Timing" : "Aligned Timing");
+      }
+
+      if (opts->dmr_cc_scan == 0 && state->dmr_neighbor_count > 0)
+      {
+        int is_t3_nb = (state->dmr_t3_syscode != 0 || strncmp (state->dmr_site_parms, "TIII", 4) == 0);
+        uint16_t cur_net = 0, cur_site = 0, cur_def_n = 1;
+        if (is_t3_nb && state->dmr_t3_syscode != 0)
+          dmr_parse_t3_syscode ((uint16_t)state->dmr_t3_syscode, &cur_net, &cur_site, &cur_def_n, NULL, 0);
+        printw ("\n|        | Adjacent Site%s: ", (state->dmr_neighbor_count == 1) ? "" : "s");
+        for (uint8_t i = 0; i < state->dmr_neighbor_count; i++)
+        {
+          uint16_t nb_sys = state->dmr_neighbors[i];
+          if (i > 0)
+            printw (", ");
+          if (!is_t3_nb)
+          {
+            printw ("%u", nb_sys);
+            continue;
+          }
+          uint16_t nb_net = 0, nb_site = 0, nb_def_n = 1;
+          dmr_parse_t3_syscode (nb_sys, &nb_net, &nb_site, &nb_def_n, NULL, 0);
+          uint16_t nb_n = dmr_effective_t3_n (opts, state, nb_sys, nb_def_n, 0);
+          uint16_t nb_mask = (nb_n == 0) ? 0 : (uint16_t)((1U << nb_n) - 1U);
+          if (state->dmr_t3_syscode != 0 && nb_net != cur_net)
+          {
+            if (nb_n != 0)
+              printw ("%d-%d.%d", nb_net + 1, (nb_site >> nb_n) + 1, (nb_site & nb_mask) + 1);
+            else
+              printw ("%d-%d", nb_net, nb_site);
+          }
+          else
+          {
+            if (nb_n != 0)
+              printw ("%d.%d", (nb_site >> nb_n) + 1, (nb_site & nb_mask) + 1);
+            else
+              printw ("%d", nb_site);
+          }
+        }
+      }
 
     }
     else if (lls == 32 || lls == 33 || lls == 34)
     {
-      printw ("DMR MS - DCC: %02i; ", state->dmr_color_code);
+      if (state->dmr_color_code <= 15)
+        printw ("DMR MS - DCC: %02i; ", state->dmr_color_code);
+      else
+        printw ("DMR MS - DCC: --; ");
 
       if (state->dmr_is_ras == 1)
-        printw ("{RAS}");
+      {
+        if (state->ras_effective_key == 0 && state->carrier == 1 && !filter_mismatch)
+        {
+          attron(COLOR_PAIR(1));
+          printw ("[RAS]");
+          attroff(COLOR_PAIR(1));
+          attron(COLOR_PAIR(carrier_color));
+        }
+        else
+          printw ("[RAS]");
+      }
     }
     else if (lls == 0 || lls == 1) //P1
     {
       printw ("P25p1  - %05llX:%03llX:%03llX; RFSS: %lld SITE: %lld ", state->p2_wacn, state->p2_sysid, state->p2_cc, state->p2_rfssid, state->p2_siteid);
-      if (state->p25_cc_freq != 0)
+      if (opts->p25_trunk == 1 && state->p25_cc_freq != 0)
       {
         printw ("Freq: %.06lf MHz", (double)state->p25_cc_freq/1000000);
       }
 
       //load talker aliases here (Moto, Tait, Harris)
+      state->generic_talker_alias[0][0] = 0;
       for (int16_t i = 0; i < state->group_tally; i++)
       {
         if (state->group_array[i].groupNumber == state->lastsrc) //or state->lastsrc
@@ -974,23 +1578,26 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       {
         attron(COLOR_PAIR(2));
         printw (" Phase 2 Missing Parameters ");
-        attron(COLOR_PAIR(3));
+        attroff(COLOR_PAIR(2));
+        if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
       }
       else if (state->p2_wacn == 0xFFFFF || state->p2_sysid == 0xFFF || state->p2_cc == 0xFFF)
       {
         attron(COLOR_PAIR(2));
         printw (" Phase 2 Invalid Parameters ");
-        attron(COLOR_PAIR(3));
+        attroff(COLOR_PAIR(2));
+        if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
       }
       else
       {
-        if (state->p25_cc_freq != 0)
+        if (opts->p25_trunk == 1 && state->p25_cc_freq != 0)
         {
           printw ("Freq: %.06lf MHz", (double)state->p25_cc_freq/1000000);
         }
       }
 
       //load talker aliases here (Moto, Tait, Harris)
+      state->generic_talker_alias[0][0] = 0;
       for (int16_t i = 0; i < state->group_tally; i++)
       {
         if (state->group_array[i].groupNumber == state->lastsrc)
@@ -1001,6 +1608,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       }
 
       //load talker aliases here (Moto, Tait, Harris)
+      state->generic_talker_alias[1][0] = 0;
       for (int16_t i = 0; i < state->group_tally; i++)
       {
         if (state->group_array[i].groupNumber == state->lastsrcR)
@@ -1019,15 +1627,33 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
     {
       attron(COLOR_PAIR(2));
     }
-    printw ("TGT: [%8i] SRC: [%8i] ", state->lasttg, state->lastsrc);
+    {
+      char tgt_s[16], src_s[16];
+      uint32_t ltg = (state->lasttg > 0) ? (uint32_t)state->lasttg : 0;
+      uint32_t lsrc = (state->lastsrc > 0) ? (uint32_t)state->lastsrc : 0;
+      printw ("TGT: [%s] SRC: [%s] ",
+              dmr_format_id(dmr_fmt_opts, ltg, tgt_s, sizeof(tgt_s), 8),
+              dmr_format_id(dmr_fmt_opts, lsrc, src_s, sizeof(src_s), 8));
+    }
     if (state->dmrburstL != 16 && state->carrier == 1 && state->lasttg > 0 && state->lastsrc > 0)
     {
       attroff(COLOR_PAIR(2));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
-    printw ("%s | ", state->call_string[0]);
-    printw ("%s ", DMRBusrtTypes[state->dmrburstL]);
+    int is_aloha_0 = ncurses_print_slot_call_string (state, 0, lls, time(NULL));
+    if (lls > 1 && lls < 30 && state->dmr_hangtime[0] && (state->lasttg > 0 || state->lastsrc > 0))
+    {
+      printw ("PROTECT ");
+    }
+    else if (is_aloha_0 && state->dmr_t3_aloha_mask[0] != 0)
+    {
+      printw ("CSBK M:%u", state->dmr_t3_aloha_mask[0]);
+    }
+    else
+    {
+      printw ("%s ", DMRBusrtTypes[state->dmrburstL]);
+    }
 
     if (opts->slot_preference == 1 && opts->audio_out_type == 5 && opts->audio_out == 1 && ( state->dmrburstL == 16 || state->dmrburstL == 21) && (state->dmrburstR == 16 || state->dmrburstR == 21)) printw ("*M*");
 
@@ -1036,28 +1662,29 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
 
     printw ("| V XTRA | "); //10 spaces
 
-    if(state->dmrburstL == 16 && state->payload_algid == 0 && state->dmr_so & 0x40) //4F or CF mask? & 0xCF currently //&& (state->dmr_so & 0xCF) == 0x40
+    int show_bp_0 = ncurses_bp_ready (0, state->carrier == 1 && state->dmrburstL == 16 && state->payload_algid == 0 && (state->dmr_so & 0x40), state->lasttg);
+    if (show_bp_0) //4F or CF mask? & 0xCF currently //&& (state->dmr_so & 0xCF) == 0x40
     {
       attron(COLOR_PAIR(5));
       printw (" **BP** ");
       attroff(COLOR_PAIR(5));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
-    if(state->dmrburstL == 16 && state->payload_algid == 0 && state->K > 0 && state->dmr_fid == 0x10 && state->dmr_so & 0x40)
+    if (show_bp_0 && state->K > 0 && state->dmr_fid == 0x10)
     {
       attron(COLOR_PAIR(1));
       printw ("BP Key: %3lld ", state->K);
       attroff(COLOR_PAIR(1));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
-    if(state->dmrburstL == 16 && state->payload_algid == 0 && state->H > 0 && state->dmr_fid == 0x68 && state->dmr_so & 0x40)
+    if (show_bp_0 && state->H > 0 && state->dmr_fid == 0x68)
     {
       attron(COLOR_PAIR(1));
       printw ("Hytera BP Key: %010llX ", state->H);
       attroff(COLOR_PAIR(1));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
     //ALG, KeyID, MI                            //was key_id
@@ -1066,7 +1693,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       attron(COLOR_PAIR(1));
       printw ("ALG: 0x%02X KEY: 0x%02X MI: 0x%08llX ", state->payload_algid, state->payload_keyid, state->payload_mi);
       attroff(COLOR_PAIR(1));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
     //P25 FDMA/TDMA
@@ -1075,7 +1702,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       attron(COLOR_PAIR(1));
       printw ("ALG: 0x%02X KEY: 0x%04X MI: 0x%016llX ", state->payload_algid, state->payload_keyid, state->payload_miP);
       attroff(COLOR_PAIR(1));
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
     //Anytone 0x01 will never show here since its converted to 0x21 for handling
@@ -1084,61 +1711,61 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       attron(COLOR_PAIR(1));
       printw("RC4 ");
       if (state->R != 0) { printw("Key: %010llX ", state->R); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x20)
     {
       attron(COLOR_PAIR(1));
       printw("Kenwood Scrambler ");
       if (state->R != 0) { printw("Key: %05lld ", state->R); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x81 || state->payload_algid == 0x22)
     {
       attron(COLOR_PAIR(1));
       printw("DES1 ");
       if (state->R != 0) { printw("Key: %010llX ", state->R); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x9F)
     {
       attron(COLOR_PAIR(1));
       printw("DES-XL ");
       if (state->R != 0) { printw("Key: %010llX ", state->R); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x82)
     {
       attron(COLOR_PAIR(1));
       printw("DES2 ");
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x83)
     {
       attron(COLOR_PAIR(1));
       printw("DES3 ");
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x89 || state->payload_algid == 0x24)
     {
       attron(COLOR_PAIR(1));
       printw("AES-128 ");
       if (state->aes_key_loaded[0] != 0) { printw("KS: %016llX ", state->A2[0]); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x84 || state->payload_algid == 0x25 || state->payload_algid == 0x05)
     {
       attron(COLOR_PAIR(1));
       printw("AES-256 ");
       if (state->aes_key_loaded[0] != 0) { printw("KS: %016llX ", state->A4[0]); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x26)
     {
       attron(COLOR_PAIR(1));
       printw("Caltta BP ");
       // if (state->aes_key_loaded[0] != 0) { printw("KS: %016llX ", state->A4[0]); } //TODO: This
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid == 0x02)
     {
@@ -1146,14 +1773,14 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       printw("Hytera Enhanced");
       if (state->R != 0)
           printw(" Key: %010llX", state->R);
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
     if (state->payload_algid >= 0x31 && state->payload_algid <= 0x3A)
     {
       attron(COLOR_PAIR(1));
       printw("Kirisun Encryption ");
       if (state->aes_key_loaded[0] != 0) { printw("KS: %016llX ", state->A4[0]); }
-      attron(COLOR_PAIR(3));
+      attron(COLOR_PAIR(carrier_color));
     }
 
     printw ("\n");
@@ -1163,21 +1790,23 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
 
     attron(COLOR_PAIR(4));
 
-    if(state->dmrburstL == 16 || state->dmrburstL == 21 || state->dmrburstL == 26  || state->dmrburstL == 27 || state->dmrburstL == 32) //only during call
+    if(state->dmrburstL == 16 || state->dmrburstL == 2 || state->dmrburstL == 21 || state->dmrburstL == 26  || state->dmrburstL == 27 || state->dmrburstL == 32) //during call and DMR TLC
     {
 
       attron(COLOR_PAIR(4));
 
       //Embedded GPS (not LRRP)
-      printw  ("%s ", state->dmr_embedded_gps[0]);
+      if (state->dmrburstL != 2 && state->dmr_embedded_gps[0][0] != 0)
+        printw  ("%s ", state->dmr_embedded_gps[0]);
 
       //Embedded Talker Alias String
-      printw ("%s ", state->generic_talker_alias[0]);
+      if (state->generic_talker_alias[0][0] != 0)
+        printw ("%s ", state->generic_talker_alias[0]);
 
       attroff(COLOR_PAIR(5));
       if (state->carrier == 1)
       {
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
     }
 
@@ -1189,24 +1818,24 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
     }
 
     //Group Name Labels from CSV import
-    if (state->dmrburstL == 16 || state->dmrburstL > 19)
+    if (state->lasttg > 0 && (state->dmrburstL == 16 || state->dmrburstL == 2 || state->dmrburstL == 1 || state->dmrburstL > 19 || state->dmr_hangtime[0]))
     {
       for (int k = 0; k < state->group_tally; k++)
       {
-        if (state->group_array[k].groupNumber == state->lasttg)
+        if (state->group_array[k].groupNumber == (unsigned long)state->lasttg)
         {
           attron(COLOR_PAIR(4));
           printw (" [%s]", state->group_array[k].groupName);
           printw ("[%s] ", state->group_array[k].groupMode);
           if (state->carrier == 1)
           {
-            attron(COLOR_PAIR(3));
+            attron(COLOR_PAIR(carrier_color));
           }
         }
       }
     }
 
-    if (state->carrier == 1) attron(COLOR_PAIR(3));
+    if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
     else attroff(COLOR_PAIR(4));
 
     printw ("\n");
@@ -1219,15 +1848,33 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       {
         attron(COLOR_PAIR(2));
       }
-      printw ("TGT: [%8i] SRC: [%8i] ", state->lasttgR, state->lastsrcR);
+      {
+        char tgt_s[16], src_s[16];
+        uint32_t ltgR = (state->lasttgR > 0) ? (uint32_t)state->lasttgR : 0;
+        uint32_t lsrcR = (state->lastsrcR > 0) ? (uint32_t)state->lastsrcR : 0;
+        printw ("TGT: [%s] SRC: [%s] ",
+                dmr_format_id(dmr_fmt_opts, ltgR, tgt_s, sizeof(tgt_s), 8),
+                dmr_format_id(dmr_fmt_opts, lsrcR, src_s, sizeof(src_s), 8));
+      }
       if (state->dmrburstR != 16 && state->carrier == 1 && state->lasttgR > 0 && state->lastsrcR > 0)
       {
         attroff(COLOR_PAIR(2));
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
 
-      printw ("%s | ", state->call_string[1]);
-      printw ("%s ", DMRBusrtTypes[state->dmrburstR]);
+      int is_aloha_1 = ncurses_print_slot_call_string (state, 1, lls, time(NULL));
+      if (lls > 1 && lls < 30 && state->dmr_hangtime[1] && (state->lasttgR > 0 || state->lastsrcR > 0))
+      {
+        printw ("PROTECT ");
+      }
+      else if (is_aloha_1 && state->dmr_t3_aloha_mask[1] != 0)
+      {
+        printw ("CSBK M:%u", state->dmr_t3_aloha_mask[1]);
+      }
+      else
+      {
+        printw ("%s ", DMRBusrtTypes[state->dmrburstR]);
+      }
 
       if (opts->slot_preference == 0 && opts->audio_out_type == 5 && opts->audio_out == 1 && ( state->dmrburstL == 16 || state->dmrburstL == 21) && (state->dmrburstR == 16 || state->dmrburstR == 21) ) printw ("*M*");
 
@@ -1235,27 +1882,28 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
 
       printw ("| V XTRA | "); //10 spaces
 
-      if(state->dmrburstR == 16 && state->payload_algidR == 0 && state->dmr_soR & 0x40) //4F or CF mask?
+      int show_bp_1 = ncurses_bp_ready (1, state->carrier == 1 && state->dmrburstR == 16 && state->payload_algidR == 0 && (state->dmr_soR & 0x40), state->lasttgR);
+      if (show_bp_1) //4F or CF mask?
       {
         attron(COLOR_PAIR(5));
         printw (" **BP** ");
         attroff(COLOR_PAIR(5));
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
 
-      if(state->dmrburstR == 16 && state->payload_algidR == 0 && state->K > 0 && state->dmr_soR & 0x40 && state->dmr_fidR == 0x10)
+      if (show_bp_1 && state->K > 0 && state->dmr_fidR == 0x10)
       {
         attron(COLOR_PAIR(1));
         printw ("BP Key: %3lld ", state->K);
         attroff(COLOR_PAIR(1));
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
-      if(state->dmrburstR == 16 && state->payload_algidR == 0 && state->H > 0 && state->dmr_soR & 0x40 && state->dmr_fidR == 0x68)
+      if (show_bp_1 && state->H > 0 && state->dmr_fidR == 0x68)
       {
         attron(COLOR_PAIR(1));
         printw ("Hytera BP Key: %010llX ", state->H);
         attroff(COLOR_PAIR(1));
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       //ALG, KeyID, MI 2                          //was keyidR
       if(state->dmrburstR == 16 && state->payload_algidR > 0 && state->dmr_soR & 0x40)
@@ -1263,7 +1911,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         attron(COLOR_PAIR(1));
         printw ("ALG: 0x%02X KEY: 0x%02X MI: 0x%08llX ", state->payload_algidR, state->payload_keyidR, state->payload_miR);
         attroff(COLOR_PAIR(1));
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       //P25-P1 and P2
       if(state->dmrburstR > 19 && state->payload_algidR > 0 && state->payload_algidR != 0x80)
@@ -1271,7 +1919,7 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         attron(COLOR_PAIR(1));
         printw ("ALG: 0x%02X KEY: 0x%04X MI: 0x%016llX ", state->payload_algidR, state->payload_keyidR, state->payload_miN);
         attroff(COLOR_PAIR(1));
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
 
       //Anytone 0x01 will never show here since its converted to 0x21 for handling
@@ -1280,61 +1928,61 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         attron(COLOR_PAIR(1));
         printw("RC4 ");
         if (state->RR != 0) { printw("Key: %010llX ", state->RR); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x20)
       {
         attron(COLOR_PAIR(1));
         printw("Kenwood Scrambler ");
         if (state->RR != 0) { printw("Key: %05lld ", state->RR); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x81 || state->payload_algidR == 0x22)
       {
         attron(COLOR_PAIR(1));
         printw("DES1 ");
         if (state->RR != 0) { printw("Key: %010llX ", state->RR); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x9F)
       {
         attron(COLOR_PAIR(1));
         printw("DES-XL ");
         if (state->RR != 0) { printw("Key: %010llX ", state->RR); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x82)
       {
         attron(COLOR_PAIR(1));
         printw("DES2 ");
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x83)
       {
         attron(COLOR_PAIR(1));
         printw("DES3 ");
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x89 || state->payload_algidR == 0x24)
       {
         attron(COLOR_PAIR(1));
         printw("AES-128 ");
         if (state->aes_key_loaded[1] != 0) { printw("KS: %016llX ", state->A2[1]); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x84 || state->payload_algidR == 0x25 || state->payload_algidR == 0x05)
       {
         attron(COLOR_PAIR(1));
         printw("AES-256 ");
         if (state->aes_key_loaded[1] != 0) { printw("KS: %016llX ", state->A4[1]); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x26)
       {
         attron(COLOR_PAIR(1));
         printw("Caltta BP ");
         // if (state->aes_key_loaded[1] != 0) { printw("KS: %016llX ", state->A4[1]); } //TODO: This
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR == 0x02)
       {
@@ -1342,14 +1990,14 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
         printw("Hytera Enhanced");
         if (state->RR != 0)
           printw(" Key: %010llX", state->RR);
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
       if (state->payload_algidR >= 0x31 && state->payload_algidR <= 0x3A)
       {
         attron(COLOR_PAIR(1));
         printw("Kirisun Advanced ");
         if (state->aes_key_loaded[1] != 0) { printw("KS: %016llX ", state->A4[1]); }
-        attron(COLOR_PAIR(3));
+        attron(COLOR_PAIR(carrier_color));
       }
 
       printw ("\n");
@@ -1359,20 +2007,22 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
 
       attron(COLOR_PAIR(4));
 
-      if(state->dmrburstR == 16 || state->dmrburstR == 21) //only during call
+      if(state->dmrburstR == 16 || state->dmrburstR == 2 || state->dmrburstR == 21) //during call and DMR TLC
       {
 
         //Embedded GPS (not LRRP)
         attron(COLOR_PAIR(4));
-        printw  ("%s ", state->dmr_embedded_gps[1]);
+        if (state->dmrburstR != 2 && state->dmr_embedded_gps[1][0] != 0)
+          printw  ("%s ", state->dmr_embedded_gps[1]);
 
         //Embedded Talker Alias String
-        printw ("%s ", state->generic_talker_alias[1]);
+        if (state->generic_talker_alias[1][0] != 0)
+          printw ("%s ", state->generic_talker_alias[1]);
 
         attroff(COLOR_PAIR(5));
         if (state->carrier == 1)
         {
-          attron(COLOR_PAIR(3));
+          attron(COLOR_PAIR(carrier_color));
         }
 
       }
@@ -1385,11 +2035,11 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
       }
 
       //Group Name Labels from CSV import
-      if (state->dmrburstR == 16 || state->dmrburstR > 19)
+      if (state->lasttgR > 0 && (state->dmrburstR == 16 || state->dmrburstR == 2 || state->dmrburstR == 1 || state->dmrburstR > 19 || state->dmr_hangtime[1]))
       {
         for (int k = 0; k < state->group_tally; k++)
         {
-          if (state->group_array[k].groupNumber == state->lasttgR)
+          if (state->group_array[k].groupNumber == (unsigned long)state->lasttgR)
           {
             attron(COLOR_PAIR(4));
             printw (" [%s]", state->group_array[k].groupName);
@@ -1397,49 +2047,386 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
           }
           if (state->carrier == 1)
           {
-            attron(COLOR_PAIR(3));
+            attron(COLOR_PAIR(carrier_color));
           }
         }
       }
 
-      if (state->carrier == 1) attron(COLOR_PAIR(3));
+      if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
       else attroff(COLOR_PAIR(4));
 
       printw ("\n");
 
       if (1 == 1) //opts->p25_trunk == 1
       {
-        printw ("|        | "); //Active Trunking Channels
-
         //active channel display
-        attron(COLOR_PAIR(4));
-        for (int i = 0; i < 31; i++) //up to 31 idas channels
-        {
-          if (state->active_channel[i] != 0) printw ("%s", state->active_channel[i]);
-        }
+        if (lls == 10 || lls == 11 || lls == 12 || lls == 13 || (lls >= 32 && lls <= 34))
+          dmr_t3_active_expire (opts, state, time(NULL));
 
-        if (state->carrier == 1) attron(COLOR_PAIR(3));
-        else attroff(COLOR_PAIR(4));
-        printw ("\n");
+        int is_cap_plus_disp = (opts->dmr_cc_scan == 0 &&
+                                state->dmr_t3_syscode == 0 &&
+                                (state->dmr_rest_channel != -1 || strncmp (state->dmr_branding_sub, "Cap+", 4) == 0));
+        int has_t3_active = 0;
+        for (int i = 0; i < 31; i++)
+        {
+          if (state->dmr_t3_active_chan[i] != 0)
+          {
+            has_t3_active = 1;
+            break;
+          }
+        }
+        int is_t3_disp = (opts->dmr_cc_scan == 0 &&
+                          !is_cap_plus_disp &&
+                          (state->dmr_t3_syscode != 0 ||
+                           strncmp (state->dmr_site_parms, "TIII", 4) == 0 ||
+                           state->dmr_t3_known_chan_count > 0 ||
+                           has_t3_active));
+
+        if (is_cap_plus_disp)
+        {
+          uint32_t cap_lsn_mask = state->dmr_cap_known_lsn_mask;
+          for (int row = 1; row <= 16; row++)
+          {
+            if (((opts->p25_trunk == 1 || opts->dmr_lcn_finder == 1) && state->trunk_chan_map[row] != 0) ||
+                state->active_channel[row][0] != '\0' ||
+                row == state->dmr_rest_channel)
+              cap_lsn_mask |= (1u << row);
+          }
+
+          if (cap_lsn_mask != 0)
+          {
+            time_t cap_now = time (NULL);
+            long int cap_cur_freq = (opts->p25_trunk == 1 || opts->dmr_lcn_finder == 1)
+                                      ? trunk_get_current_freq (opts, state)
+                                      : 0;
+
+            int cap_active_fresh = (state->last_active_time != 0 && (cap_now - state->last_active_time) <= 3);
+            int cap_active_held = (state->carrier == 1 && !cap_active_fresh &&
+                                   state->last_active_time != 0 && (cap_now - state->last_active_time) <= 15);
+            int cur_cap_base = 0;
+            if (cap_cur_freq > 0)
+            {
+              for (int c = 1; c <= 16; c++)
+              {
+                if (state->trunk_chan_map[c] != 0 && labs (state->trunk_chan_map[c] - cap_cur_freq) <= 500)
+                {
+                  cur_cap_base = ((c - 1) & ~1) + 1;
+                  break;
+                }
+              }
+            }
+
+            for (int row = 1; row <= 16; row += 2)
+            {
+              if ((cap_lsn_mask & ((1u << row) | (1u << (row + 1)))) == 0)
+                continue;
+
+              char local_buf[2][96];
+              const char * slot_raw[2];
+              int slot_stale[2] = {0, 0};
+              for (int s = 0; s < 2; s++)
+              {
+                int lsn = row + s;
+                if (cur_cap_base > 0 && row == cur_cap_base &&
+                    ncurses_format_dmr_local_slot (state, dmr_fmt_opts, s, local_buf[s], sizeof(local_buf[s])))
+                  slot_raw[s] = local_buf[s];
+                else if (cap_active_fresh && state->active_channel[lsn][0] != '\0')
+                  slot_raw[s] = state->active_channel[lsn];
+                else if (lsn == state->dmr_rest_channel)
+                  slot_raw[s] = "Rest";
+                else if (cap_active_held && state->active_channel[lsn][0] != '\0' &&
+                         !(cur_cap_base > 0 && row == cur_cap_base))
+                {
+                  slot_raw[s] = state->active_channel[lsn];
+                  slot_stale[s] = 1;
+                }
+                else
+                  slot_raw[s] = "";
+              }
+              char col1[32], col2[32];
+              ncurses_format_slot_col (slot_raw[0], col1, sizeof(col1), 24);
+              ncurses_format_slot_col (slot_raw[1], col2, sizeof(col2), 24);
+
+              int row_mapped = ((opts->p25_trunk == 1 || opts->dmr_lcn_finder == 1) &&
+                                (state->trunk_chan_map[row] != 0 || state->trunk_chan_map[row + 1] != 0));
+              attr_t row_attr = row_mapped ? (attr_t)COLOR_PAIR(4) : (attr_t)(COLOR_PAIR(4) | A_DIM);
+              attr_t col1_attr = (row_mapped && !slot_stale[0]) ? (attr_t)COLOR_PAIR(4) : (attr_t)(COLOR_PAIR(4) | A_DIM);
+              attr_t col2_attr = (row_mapped && !slot_stale[1]) ? (attr_t)COLOR_PAIR(4) : (attr_t)(COLOR_PAIR(4) | A_DIM);
+
+              printw ("|        | ");
+              attron(row_attr);
+              printw ("LSN %2d: ", row);
+              attroff(row_attr);
+
+              attron(col1_attr);
+              printw ("%-24s", col1);
+              attroff(col1_attr);
+
+              attron(row_attr);
+              if (col2[0] != '\0')
+              {
+                printw (" | LSN %2d: ", row + 1);
+                attroff(row_attr);
+                attron(col2_attr);
+                printw ("%s", col2);
+                attroff(col2_attr);
+              }
+              else
+              {
+                printw (" | LSN %2d:", row + 1);
+                attroff(row_attr);
+              }
+
+              if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
+              printw ("\n");
+            }
+          }
+        }
+        else if (is_t3_disp)
+        {
+          uint16_t t3_chans[31];
+          int t3_cnt = 0;
+          memset (t3_chans, 0, sizeof(t3_chans));
+
+          if (opts->p25_trunk == 1 || opts->dmr_lcn_finder == 1)
+          {
+            for (int ch = 1; ch < 0xFFE; ch++)
+            {
+              if (state->trunk_chan_map[ch] != 0)
+                t3_disp_add_chan (t3_chans, &t3_cnt, (uint16_t)ch);
+            }
+          }
+          int known_n = state->dmr_t3_known_chan_count;
+          if (known_n < 0 || known_n > 31)
+            known_n = 0;
+          for (int i = 0; i < known_n; i++)
+            t3_disp_add_chan (t3_chans, &t3_cnt, state->dmr_t3_known_chans[i]);
+          for (int i = 0; i < 31; i++)
+            t3_disp_add_chan (t3_chans, &t3_cnt, state->dmr_t3_active_chan[i]);
+          int cc_lpcn = trunk_get_t3_cc_lpcn (state);
+          if (cc_lpcn > 0 && cc_lpcn < 0xFFE)
+            t3_disp_add_chan (t3_chans, &t3_cnt, (uint16_t)cc_lpcn);
+          int cur_t3_ch = trunk_get_t3_cur_lpcn (opts, state);
+          if (cur_t3_ch > 0 && cur_t3_ch < 0xFFE)
+            t3_disp_add_chan (t3_chans, &t3_cnt, (uint16_t)cur_t3_ch);
+
+          uint16_t max_ch = (t3_cnt > 0) ? t3_chans[t3_cnt - 1] : 0;
+          int ch_w = (max_ch >= 1000) ? 4 : (max_ch >= 100) ? 3 : (max_ch >= 10) ? 2 : 1;
+          int slot_w = (ch_w <= 3) ? 22 : 21;
+
+          static int s_t3_prev_carrier = 0;
+          static int s_t3_prev_ch = 0;
+          static time_t s_t3_carrier_start = 0;
+          time_t t3_now = time (NULL);
+          if (state->carrier == 0)
+            s_t3_carrier_start = 0;
+          else if (!s_t3_prev_carrier || cur_t3_ch != s_t3_prev_ch || s_t3_carrier_start == 0)
+            s_t3_carrier_start = t3_now;
+          s_t3_prev_carrier = state->carrier;
+          s_t3_prev_ch = cur_t3_ch;
+
+          int aloha_recent = ((state->dmr_t3_aloha_slot_time[0] != 0 && (t3_now - state->dmr_t3_aloha_slot_time[0]) <= 3) ||
+                              (state->dmr_t3_aloha_slot_time[1] != 0 && (t3_now - state->dmr_t3_aloha_slot_time[1]) <= 3));
+          int t3_known_vc = (cc_lpcn > 0 && cur_t3_ch > 0 && cur_t3_ch != cc_lpcn);
+          int t3_on_cc = !t3_known_vc && ((cc_lpcn > 0 && cur_t3_ch == cc_lpcn) || aloha_recent);
+          int t3_status_unknown = (t3_known_vc ||
+                                   (opts->p25_is_tuned == 1 && !t3_on_cc) ||
+                                   (state->carrier == 1 && !t3_on_cc &&
+                                    s_t3_carrier_start != 0 && (t3_now - s_t3_carrier_start) > 3 &&
+                                    (state->last_active_time == 0 || (t3_now - state->last_active_time) > 3)));
+
+          for (int ci = 0; ci < t3_cnt; ci++)
+          {
+            uint16_t ch = t3_chans[ci];
+            int found[2] = {-1, -1};
+            for (int k = 0; k < 31; k++)
+            {
+              if (state->dmr_t3_active_chan[k] == ch && state->active_channel[k][0] != '\0')
+              {
+                int sl = state->dmr_t3_active_slot[k] & 1;
+                if (found[sl] < 0)
+                  found[sl] = k;
+              }
+            }
+
+            char local_buf[2][96];
+            const char * slot_raw[2];
+            int slot_stale[2] = {0, 0};
+            int is_cur_t3_ch = (cur_t3_ch > 0 && ch == (uint16_t)cur_t3_ch);
+            for (int ts = 0; ts < 2; ts++)
+            {
+              uint8_t cur_burst = (ts == 0) ? state->dmrburstL : state->dmrburstR;
+              int cur_slot_idle = (is_cur_t3_ch && state->carrier == 1 &&
+                                   (cur_burst == 9 || cur_burst == 3) &&
+                                   state->dmr_hangtime[ts] == 0);
+              if (is_cur_t3_ch &&
+                  ncurses_format_dmr_local_slot (state, dmr_fmt_opts, ts, local_buf[ts], sizeof(local_buf[ts])))
+                slot_raw[ts] = local_buf[ts];
+              else if (found[ts] >= 0 &&
+                       (!t3_status_unknown || is_cur_t3_ch) &&
+                       !(cur_slot_idle && (t3_now - state->dmr_t3_active_time[found[ts]]) >= 2))
+                slot_raw[ts] = state->active_channel[found[ts]];
+              else if (cc_lpcn > 0 && ch == (uint16_t)cc_lpcn &&
+                       state->dmr_t3_aloha_slot_time[ts] != 0 &&
+                       (state->dmr_t3_syscode == 0 || state->dmr_t3_aloha_syscode == state->dmr_t3_syscode))
+                slot_raw[ts] = "Control";
+              else if (found[ts] >= 0 && t3_status_unknown && !is_cur_t3_ch &&
+                       state->carrier == 1 &&
+                       (t3_now - state->dmr_t3_active_time[found[ts]]) <= 15)
+              {
+                slot_raw[ts] = state->active_channel[found[ts]];
+                slot_stale[ts] = 1;
+              }
+              else
+                slot_raw[ts] = "";
+            }
+
+            char col1[32], col2[32];
+            ncurses_format_slot_col (slot_raw[0], col1, sizeof(col1), slot_w);
+            ncurses_format_slot_col (slot_raw[1], col2, sizeof(col2), slot_w);
+
+            int row_mapped = ((opts->p25_trunk == 1 || opts->dmr_lcn_finder == 1) && ch < 0xFFE && state->trunk_chan_map[ch] != 0);
+            attr_t row_attr = row_mapped ? (attr_t)COLOR_PAIR(4) : (attr_t)(COLOR_PAIR(4) | A_DIM);
+            attr_t col1_attr = (row_mapped && !slot_stale[0]) ? (attr_t)COLOR_PAIR(4) : (attr_t)(COLOR_PAIR(4) | A_DIM);
+            attr_t col2_attr = (row_mapped && !slot_stale[1]) ? (attr_t)COLOR_PAIR(4) : (attr_t)(COLOR_PAIR(4) | A_DIM);
+
+            printw ("|        | ");
+            attron(row_attr);
+            printw ("Ch %*u | TS1: ", ch_w, (unsigned)ch);
+            attroff(row_attr);
+
+            attron(col1_attr);
+            printw ("%-*s", slot_w, col1);
+            attroff(col1_attr);
+
+            attron(row_attr);
+            if (col2[0] != '\0')
+            {
+              printw (" | TS2: ");
+              attroff(row_attr);
+              attron(col2_attr);
+              printw ("%s", col2);
+              attroff(col2_attr);
+            }
+            else
+            {
+              printw (" | TS2:");
+              attroff(row_attr);
+            }
+
+            if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
+            printw ("\n");
+          }
+
+          for (int i = 0; i < 31; i++)
+          {
+            if (state->dmr_t3_active_chan[i] == 0xFFF && state->active_channel[i][0] != '\0' &&
+                (!t3_status_unknown || (state->carrier == 1 && (t3_now - state->dmr_t3_active_time[i]) <= 15)))
+            {
+              char col[64];
+              ncurses_format_slot_col (state->active_channel[i], col, sizeof(col), 50);
+              printw ("|        | ");
+              attron(COLOR_PAIR(4) | A_DIM);
+              printw ("Ch %*u | TS%u: %s", ch_w, 0U, (unsigned)(state->dmr_t3_active_slot[i] + 1U), col);
+              attroff(COLOR_PAIR(4) | A_DIM);
+              if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
+              printw ("\n");
+            }
+          }
+        }
+        else
+        {
+          int has_active = 0;
+          if (opts->dmr_cc_scan == 0)
+          {
+            for (int i = 0; i < 31; i++) //up to 31 idas channels
+            {
+              if (state->active_channel[i][0] != '\0' &&
+                  !ncurses_is_bare_dmr_slot_entry (state->active_channel[i]))
+              {
+                has_active = 1;
+                break;
+              }
+            }
+          }
+
+          if (has_active)
+          {
+            printw ("|        | "); //Active Trunking Channels
+            attron(COLOR_PAIR(4));
+            int active_lines = 0;
+            for (int i = 0; i < 31; i++) //up to 31 idas channels
+            {
+              if (state->active_channel[i][0] != '\0' &&
+                  !ncurses_is_bare_dmr_slot_entry (state->active_channel[i]))
+              {
+                if (state->dmr_t3_active_chan[i] != 0 ||
+                    strncmp (state->active_channel[i], "Active Ch: LSN ", 15) == 0 ||
+                    strncmp (state->active_channel[i], "Ch: LSN ", 8) == 0 ||
+                    strncmp (state->active_channel[i], "LSN ", 4) == 0 ||
+                    strncmp (state->active_channel[i], "Ch ", 3) == 0)
+                {
+                  if (active_lines > 0)
+                  {
+                    if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
+                    else attroff(COLOR_PAIR(4));
+                    printw ("\n|        | ");
+                    attron(COLOR_PAIR(4));
+                  }
+                  printw ("%s", state->active_channel[i]);
+                  active_lines++;
+                }
+                else
+                {
+                  printw ("%s", state->active_channel[i]);
+                }
+              }
+            }
+
+            if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
+            else attroff(COLOR_PAIR(4));
+            printw ("\n");
+          }
+        }
       }
 
       if (1 == 1) //opts->p25_trunk == 1
       {
-        printw ("|        | "); //Currently Tuned Frequency
-
-        // Tuned Frequency Display
-        if (state->p25_vc_freq[0] != 0)
+        // Tuned Frequency and Channel (Cap+/XPT LSN, TIII LPCN, Con+ LCN) Display
+        long int cur_freq = 0;
+        char chan_str[32] = "";
+        if (opts->p25_trunk == 1 || opts->dmr_lcn_finder == 1 || opts->dmr_cc_scan == 1)
         {
-          attron(COLOR_PAIR(4));
-          printw ("Frequency: %.06lf MHz  ", (double)state->p25_vc_freq[0]/1000000);
+          cur_freq = trunk_get_current_freq(opts, state);
+          trunk_get_dmr_channel_str(opts, state, cur_freq, chan_str, sizeof(chan_str));
         }
 
-        //TG Hold, if specified by user
-        if (state->tg_hold != 0) printw ("TG HOLD: %d", state->tg_hold);
+        if (cur_freq != 0 || chan_str[0] != '\0' || state->tg_hold != 0)
+        {
+          printw ("|        | "); //Currently Tuned Frequency
+          if (cur_freq != 0 || chan_str[0] != '\0')
+          {
+            attron(COLOR_PAIR(4));
+            if (cur_freq != 0 && chan_str[0] != '\0')
+              printw ("%.06lf MHz; %s  ", (double)cur_freq/1000000, chan_str);
+            else if (cur_freq != 0)
+              printw ("%.06lf MHz  ", (double)cur_freq/1000000);
+            else
+              printw ("%s  ", chan_str);
+          }
 
-        if (state->carrier == 1) attron(COLOR_PAIR(3));
-        else attroff(COLOR_PAIR(4));
-        printw ("\n");
+          //TG Hold, if specified by user
+          if (state->tg_hold != 0)
+          {
+            char hold_s[16];
+            uint32_t hold_id = (state->tg_hold > 0) ? (uint32_t)state->tg_hold : 0;
+            printw ("TG HOLD: %s", dmr_format_id(dmr_fmt_opts, hold_id, hold_s, sizeof(hold_s), 0));
+          }
+
+          if (state->carrier == 1) attron(COLOR_PAIR(carrier_color));
+          else attroff(COLOR_PAIR(4));
+          printw ("\n");
+        }
       }
 
     }  // end if not MS
@@ -1668,82 +2655,170 @@ ncursesPrinter (dsd_opts * opts, dsd_state * state)
   //colors off
   if (state->carrier == 1){ //same as above
     attroff(COLOR_PAIR(3));
+    attroff(COLOR_PAIR(6));
   }
   //only print event history if enabled
-  attron(COLOR_PAIR(4)); //cyan for history
-  printw ("--Latest Event History ([|])---Slot %d (\\)---Cycle (h)-Short/Long/Off----------\n", state->eh_slot+1);
-  if (opts->ncurses_history != 0)
+  if (!dmr_lcn_finder_blocks_trunking(opts))
   {
-    for (uint16_t i = (state->eh_index+1); i < (state->eh_index+11); i++)
+    attron(COLOR_PAIR(4)); //cyan for history
+    if (state->eh_slot == 0)
+      printw ("--Latest Event History ([|])----All (\\)-----Cycle (h)-Short/Long/Off----------\n");
+    else
+      printw ("--Latest Event History ([|])---Slot %d (\\)---Cycle (h)-Short/Long/Off----------\n", state->eh_slot);
+    if (opts->ncurses_history != 0)
     {
-      uint16_t string_size = 71; //short uniform size that doesn't exceed the fence
-      if (opts->ncurses_history == 2)
-        string_size = 1999; //full string size
-      uint8_t slot = state->eh_slot;
-      uint8_t color_pair = state->event_history_s[slot].Event_History_Items[i%255].color_pair; //this is the color pair assignment for this line
-      attron(COLOR_PAIR(4));
-
-      char text_string[2000]; memset (text_string, 0, sizeof(text_string));
-      sprintf (text_string, "%s", "BUMBLEBEETUNA");
-      if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].event_string, 13) != 0)
+      uint8_t idx0 = 1, idx1 = 1;
+      for (uint16_t step = 1; step < (state->eh_index+11); step++)
       {
-        memcpy(text_string, state->event_history_s[slot].Event_History_Items[i%255].event_string, string_size*sizeof(char));
-        text_string[string_size] = 0; //terminate string
-        printw ("| #%03d ", i%255);
-        attron(COLOR_PAIR(color_pair)); //this is where the custom color switch occurs for the event_string
-        printw ("%s\n", text_string);
+        uint16_t string_size = 71; //short uniform size that doesn't exceed the fence
+        if (opts->ncurses_history == 2)
+          string_size = 1999; //full string size
+        uint8_t slot = (state->eh_slot > 0) ? (state->eh_slot - 1) : 0;
+        uint16_t i = step;
+        if (state->eh_slot == 0)
+        {
+          char * s0 = state->event_history_s[0].Event_History_Items[idx0].event_string;
+          char * s1 = state->event_history_s[1].Event_History_Items[idx1].event_string;
+          uint8_t v0 = (idx0 < 255 && strncmp("BUMBLEBEETUNA", s0, 13) != 0);
+          uint8_t v1 = (idx1 < 255 && strncmp("BUMBLEBEETUNA", s1, 13) != 0);
+          if (v0 && (!v1 || strncmp(s0, s1, 19) >= 0)) { slot = 0; i = idx0++; }
+          else if (v1) { slot = 1; i = idx1++; }
+          else { slot = 0; i = (idx0 < 255) ? idx0 : 254; }
+        }
+        if (step <= state->eh_index)
+          continue;
+        uint8_t color_pair = state->event_history_s[slot].Event_History_Items[i%255].color_pair; //this is the color pair assignment for this line
         attron(COLOR_PAIR(4));
-      }
-      else printw ("| #%03d \n", i%255); //empty event, but since we can freely scroll now, keeps things uniform
 
-      sprintf (text_string, "%s", "BUMBLEBEETUNA");
-      if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].text_message, 13) != 0)
-      {
-        printw ("|");
-        attron(COLOR_PAIR(4)); //feel free to change this to any value you want
-        printw ("      %s\n", state->event_history_s[slot].Event_History_Items[i%255].text_message);
-        attron(COLOR_PAIR(4));
-      }
+        char text_string[2000]; memset (text_string, 0, sizeof(text_string));
+        sprintf (text_string, "%s", "BUMBLEBEETUNA");
+        if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].event_string, 13) != 0)
+        {
+          memcpy(text_string, state->event_history_s[slot].Event_History_Items[i%255].event_string, string_size*sizeof(char));
+          text_string[string_size] = 0; //terminate string
+          printw ("| #%03d ", step%255);
+          attron(COLOR_PAIR(color_pair)); //this is where the custom color switch occurs for the event_string
+          if (opts->ncurses_history == 2)
+          {
+            const char *p = text_string;
+            int first_line = 1;
+            while (*p != '\0')
+            {
+              while (!first_line && *p == ' ')
+                p++;
+              if (*p == '\0')
+                break;
+              size_t rem = strlen(p);
+              size_t chunk = (rem <= 71) ? rem : 71;
+              if (rem > 71)
+              {
+                size_t sp = 71;
+                while (sp > 20 && p[sp] != ' ')
+                  sp--;
+                if (p[sp] == ' ')
+                  chunk = sp;
+              }
+              if (!first_line)
+              {
+                attron(COLOR_PAIR(4));
+                printw ("|      ");
+                attron(COLOR_PAIR(color_pair));
+              }
+              printw ("%.*s\n", (int)chunk, p);
+              p += chunk;
+              first_line = 0;
+            }
+            if (first_line)
+              printw ("\n");
+          }
+          else
+          {
+            printw ("%s\n", text_string);
+          }
+          attron(COLOR_PAIR(4));
+        }
+        else printw ("| #%03d \n", step%255); //empty event, but since we can freely scroll now, keeps things uniform
 
-      if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].alias, 13) != 0)
-      {
-        printw ("|");
-        attron(COLOR_PAIR(4)); //feel free to change this to any value you want
-        printw ("      Alias: %s \n", state->event_history_s[slot].Event_History_Items[i%255].alias);
-        attron(COLOR_PAIR(4));
-      }
+        sprintf (text_string, "%s", "BUMBLEBEETUNA");
+        if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].text_message, 13) != 0)
+        {
+          attron(COLOR_PAIR(4));
+          if (opts->ncurses_history == 2)
+          {
+            const char *tm = state->event_history_s[slot].Event_History_Items[i%255].text_message;
+            while (*tm != '\0')
+            {
+              while (*tm == ' ')
+                tm++;
+              if (*tm == '\0')
+                break;
+              size_t rem = strlen(tm);
+              size_t chunk = (rem <= 71) ? rem : 71;
+              if (rem > 71)
+              {
+                size_t sp = 71;
+                while (sp > 20 && tm[sp] != ' ')
+                  sp--;
+                if (tm[sp] == ' ')
+                  chunk = sp;
+              }
+              printw ("|      %.*s\n", (int)chunk, tm);
+              tm += chunk;
+            }
+          }
+          else
+          {
+            printw ("|      %.71s\n", state->event_history_s[slot].Event_History_Items[i%255].text_message);
+          }
+        }
 
-      if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].gps_s, 13) != 0)
-      {
-        printw ("|");
-        attron(COLOR_PAIR(4)); //feel free to change this to any value you want
-        printw ("      GPS: %s \n", state->event_history_s[slot].Event_History_Items[i%255].gps_s);
-        attron(COLOR_PAIR(4));
-      }
+        if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].alias, 13) != 0)
+        {
+          printw ("|");
+          attron(COLOR_PAIR(4)); //feel free to change this to any value you want
+          printw ("      Alias: %s \n", state->event_history_s[slot].Event_History_Items[i%255].alias);
+          attron(COLOR_PAIR(4));
+        }
 
-      if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].internal_str, 13) != 0)
-      {
-        printw ("|");
-        attron(COLOR_PAIR(4)); //feel free to change this to any value you want
-        printw ("      DSD-FME: %s \n", state->event_history_s[slot].Event_History_Items[i%255].internal_str);
-        attron(COLOR_PAIR(4));
-      }
+        if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].gps_s, 13) != 0)
+        {
+          printw ("|");
+          attron(COLOR_PAIR(4)); //feel free to change this to any value you want
+          printw ("      GPS: %.66s\n", state->event_history_s[slot].Event_History_Items[i%255].gps_s);
+          attron(COLOR_PAIR(4));
+        }
 
+        if (strncmp(text_string, state->event_history_s[slot].Event_History_Items[i%255].internal_str, 13) != 0)
+        {
+          printw ("|");
+          attron(COLOR_PAIR(4)); //feel free to change this to any value you want
+          printw ("      DSD-FME: %s \n", state->event_history_s[slot].Event_History_Items[i%255].internal_str);
+          attron(COLOR_PAIR(4));
+        }
+
+      }
     }
+
+    printw ("------------------------------------------------------------------------------\n");
+    attroff(COLOR_PAIR(4)); //cyan for history
   }
 
-  printw ("------------------------------------------------------------------------------\n");
-  attroff(COLOR_PAIR(4)); //cyan for history
-
  refresh();
+ clock_gettime(CLOCK_MONOTONIC, &s_last_draw);
 
  //handle input
  ncurses_input_handler(opts, state, c);
+ if (has_key)
+ {
+   s_last_draw.tv_sec = 0;
+   s_last_draw.tv_nsec = 0;
+ }
 
 }
 
 void ncursesClose ()
 {
+  curs_set(1);
   endwin();
 
 }

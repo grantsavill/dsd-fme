@@ -460,13 +460,15 @@ void openMbeOutFileR (dsd_opts * opts, dsd_state * state)
 //temp filename should not have the .wav extension, will be renamed with one after event is closed
 SNDFILE * open_wav_file (char * dir, char * temp_filename, uint16_t sample_rate, uint8_t ext)
 {
+  static uint32_t wav_seq = 0;
+  uint16_t seq = (uint16_t)(++wav_seq);
   uint16_t random_number = rand();
   char * datestr = getDate();
   char * timestr = getTime();
 
   if (ext == 0)
-    sprintf (temp_filename, "%s/TEMP_%s_%s_%04X", dir, datestr, timestr, random_number);
-  else sprintf (temp_filename, "%s/TEMP_%s_%s_%04X.wav", dir, datestr, timestr, random_number);
+    sprintf (temp_filename, "%s/TEMP_%s_%s_%04X_%04X", dir, datestr, timestr, random_number, seq);
+  else sprintf (temp_filename, "%s/TEMP_%s_%s_%04X_%04X.wav", dir, datestr, timestr, random_number, seq);
 
   if (timestr != NULL)
   {
@@ -484,11 +486,12 @@ SNDFILE * open_wav_file (char * dir, char * temp_filename, uint16_t sample_rate,
   info.samplerate = sample_rate;
   info.channels = 1;
   info.format = SF_FORMAT_WAV | SF_FORMAT_PCM_16 | SF_ENDIAN_LITTLE;
-  wav = sf_open (temp_filename, SFM_RDWR, &info); //RDWR will append to file instead of overwrite file
+  wav = sf_open (temp_filename, SFM_WRITE, &info);
 
   if (wav == NULL)
   {
     fprintf (stderr,"Error - could not open wav output file %s\n", temp_filename);
+    temp_filename[0] = '\0';
     return NULL;
   }
 
@@ -504,9 +507,32 @@ SNDFILE * close_wav_file(SNDFILE * wav_file)
 
 SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename, char * dir, char * custom_tag, Event_History_I * event_struct)
 {
+  if (wav_file == NULL)
+    return NULL;
+
   sf_close(wav_file);
 
+  if (wav_out_filename == NULL || wav_out_filename[0] == '\0')
+    return NULL;
+
+  struct stat st;
+  if (stat(wav_out_filename, &st) == 0 && st.st_size < 6000)
+  {
+    remove(wav_out_filename);
+    wav_out_filename[0] = '\0';
+    return NULL;
+  }
+
+  if (event_struct == NULL)
+  {
+    remove(wav_out_filename);
+    wav_out_filename[0] = '\0';
+    return NULL;
+  }
+
   time_t event_time = event_struct->Event_History_Items[0].event_time;
+  if (event_time == 0)
+    event_time = time(NULL);
   char * datestr = getDateF(event_time);
   char * timestr = getTimeF(event_time);
   uint16_t random_number = rand();
@@ -518,15 +544,15 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
   char sys_str[200]; memset (sys_str, 0, sizeof(sys_str));
   char src_str[200]; memset (src_str, 0, sizeof(src_str));
   char tgt_str[200]; memset (tgt_str, 0, sizeof(tgt_str));
-  char gi_str[10];   memset (gi_str, 0, sizeof(gi_str));
+  char gi_str[12];   memset (gi_str, 0, sizeof(gi_str));
 
   sprintf (sys_str, "%s", event_struct->Event_History_Items[0].sysid_string);
   sprintf (src_str, "%s", event_struct->Event_History_Items[0].src_str);
   sprintf (tgt_str, "%s", event_struct->Event_History_Items[0].tgt_str);
 
   sprintf (gi_str, "%s", "");
-  if (gi == 0) sprintf (gi_str, "%s", "GROUP");
-  else if (gi == 1) sprintf (gi_str, "%s", "PRIVATE");
+  if (gi == 0) sprintf (gi_str, "%s", "_GROUP");
+  else if (gi == 1) sprintf (gi_str, "%s", "_PRIVATE");
 
   uint8_t is_string = 0;
   char emp_str[200]; memset (emp_str, 0, sizeof(emp_str));
@@ -542,6 +568,7 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
   char custom_string_temp[100];
   memset(custom_string_temp, 0, sizeof(custom_string_temp));
   memcpy(custom_string_temp, custom_tag, sizeof(custom_string_temp));
+  custom_string_temp[sizeof(custom_string_temp) - 1] = '\0';
   char * token = strtok(custom_string_temp, ":");
   char tag[3][25];
   memset(tag, 0, sizeof(tag));
@@ -573,11 +600,21 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
     else break;
   }
 
-  //check for String based TGT and SRC values (M17, YSF, DSTAR)
-  if (is_string == 1)
-    sprintf (new_filename, "%s/%s_%s_%05d_%s_%s%s%s%s_TGT_%s_SRC_%s.wav", dir, datestr, timestr, random_number, sys_str, gi_str, tag[0], tag[1], tag[2], tgt_str, src_str);
-  else //is a numerical value
-    sprintf (new_filename, "%s/%s_%s_%05d_%s_%s%s%s%s_TGT_%d_SRC_%d.wav", dir, datestr, timestr, random_number, sys_str, gi_str, tag[0], tag[1], tag[2], target_id, source_id);
+  for (int attempt = 0; attempt < 16; attempt++)
+  {
+    uint16_t suffix = (uint16_t)(random_number + attempt);
+    //check for String based TGT and SRC values (M17, YSF, DSTAR)
+    if (is_string == 1)
+      snprintf (new_filename, sizeof(new_filename), "%s/%s_%s_%05d_%s%s%s%s%s_TGT_%s_SRC_%s.wav", dir, datestr, timestr, suffix, sys_str, gi_str, tag[0], tag[1], tag[2], tgt_str, src_str);
+    else //is a numerical value
+      snprintf (new_filename, sizeof(new_filename), "%s/%s_%s_%05d_%s%s%s%s%s_TGT_%d_SRC_%d.wav", dir, datestr, timestr, suffix, sys_str, gi_str, tag[0], tag[1], tag[2], target_id, source_id);
+
+    struct stat dst_st;
+    if (stat(new_filename, &dst_st) == 0)
+      continue;
+    if (rename(wav_out_filename, new_filename) == 0)
+      break;
+  }
 
   if (timestr != NULL)
   {
@@ -590,29 +627,7 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
     datestr = NULL;
   }
 
-  rename (wav_out_filename, new_filename);
-
-  //WIP: Open File, seek, and if 44 bytes, delete it (empty wav file)
-  //TODO: May need to move the deletion ahead of renaming, and do a NULL check,
-  //some software may attempt to injest an empty .wav file first, but this should
-  //occur so quickly, the watchdog on rdio or similar shouldn't even realize it
-  //may also consider checking for a larger size, something that's more than a blip
-  //sometimes if encrypted and no key provided, if signal is marginal, short garbled audio
-  //could be written to a wav file, so may look into a value >= xx kb in size minimum
-  FILE *file = fopen(new_filename, "r");
-  if (file != NULL)
-  {
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET); // Rewind to beginning
-    fclose(file);
-
-    //debug
-    // fprintf (stderr, " Closed Wav File %s; Size: %d; \n", new_filename, size);
-
-    if (size == 44)
-      remove (new_filename);
-  }
+  wav_out_filename[0] = '\0';
 
   wav_file = NULL;
   return wav_file;
@@ -620,9 +635,14 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
 
 SNDFILE * close_and_delete_wav_file(SNDFILE * wav_file, char * wav_out_filename)
 {
-  sf_close(wav_file);
+  if (wav_file != NULL)
+    sf_close(wav_file);
   wav_file = NULL;
-  remove (wav_out_filename);
+  if (wav_out_filename != NULL && wav_out_filename[0] != '\0')
+  {
+    remove (wav_out_filename);
+    wav_out_filename[0] = '\0';
+  }
   return wav_file;
 }
 

@@ -125,10 +125,16 @@ void dmr_sd_pdu (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR
   }
 
   //dump to event history
+  const dsd_opts * fmt_opts = (strcmp(state->dmr_branding_sub, "Cap+ ") == 0 ||
+                               strcmp(state->dmr_branding_sub, "XPT ") == 0 ||
+                               state->dmr_rest_channel > 0) ? NULL : opts;
   uint32_t source = state->dmr_lrrp_source[slot];
   uint32_t target = state->dmr_lrrp_target[slot];
+  char src_s[16], tgt_s[16];
   char comp_string[500]; memset (comp_string, 0, sizeof(comp_string));
-  sprintf (comp_string, "Short Data SRC: %d; TGT: %d; ", source, target);
+  sprintf (comp_string, "Short Data SRC: %s; TGT: %s; ",
+           dmr_format_id(fmt_opts, source, src_s, sizeof(src_s), 0),
+           dmr_format_id(fmt_opts, target, tgt_s, sizeof(tgt_s), 0));
   watchdog_event_datacall (opts, state, source, target, comp_string, slot);
 
 }
@@ -136,7 +142,6 @@ void dmr_sd_pdu (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR
 //reading ETSI, seems like these aren't compressed, just that they are preset indexed values on the radio
 void dmr_udp_comp_pdu (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR_PDU)
 {
-  UNUSED(opts); UNUSED(state);
   uint16_t ipid = (DMR_PDU[0] << 8) | DMR_PDU[1];
   uint16_t said = (DMR_PDU[2] >> 4) & 0xF;
   uint16_t daid = (DMR_PDU[2] >> 0) & 0xF;
@@ -269,9 +274,16 @@ void dmr_udp_comp_pdu (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t
   char comp_string[500]; memset (comp_string, 0, sizeof(comp_string));
 
   //use data header source and target instead of idx values
+  const dsd_opts * fmt_opts = (strcmp(state->dmr_branding_sub, "Cap+ ") == 0 ||
+                               strcmp(state->dmr_branding_sub, "XPT ") == 0 ||
+                               state->dmr_rest_channel > 0) ? NULL : opts;
   uint32_t source = state->dmr_lrrp_source[slot];
   uint32_t target = state->dmr_lrrp_target[slot];
-  sprintf (comp_string, "IPC Call; SRC: %d; TGT: %d; %s", source, target, portstring);
+  char src_s[16], tgt_s[16];
+  sprintf (comp_string, "IPC Call; SRC: %s; TGT: %s; %s",
+           dmr_format_id(fmt_opts, source, src_s, sizeof(src_s), 0),
+           dmr_format_id(fmt_opts, target, tgt_s, sizeof(tgt_s), 0),
+           portstring);
   // sprintf (comp_string, "IPC: %d; OP: %d; SRC: %d:%d (%s):(%s); DST: %d:%d (%s):(%s); ", ipid, opcode, said, spid, addrstring[0], portstring[0], daid, dpid, addrstring[1], portstring[1]);
   watchdog_event_datacall (opts, state, source, target, comp_string, slot);
 
@@ -1003,13 +1015,18 @@ void dmr_locn (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR_P
     latitude  = (double)lat_sign * ( (double)lat_deg + ((double)lat_min / (double)60.0f) + ((double)lat_sec / (double)600000.0f));
     longitude = (double)lon_sign * ( (double)lon_deg + ((double)lon_min / (double)60.0f) + ((double)lon_sec / (double)600000.0f));
 
+    const dsd_opts * fmt_opts = (strcmp(state->dmr_branding_sub, "Cap+ ") == 0 ||
+                                 strcmp(state->dmr_branding_sub, "XPT ") == 0 ||
+                                 state->dmr_rest_channel > 0) ? NULL : opts;
+    char src_s[16];
+    dmr_format_id(fmt_opts, source, src_s, sizeof(src_s), 0);
     fprintf (stderr, "%s", KYEL);
-    fprintf (stderr, "\n NMEA / LOCN; Source: %d;", source);
+    fprintf (stderr, "\n NMEA / LOCN; Source: %s;", src_s);
     if (time) fprintf (stderr, " 20%02X/%02X/%02X %02X:%02X:%02X", year, month, day, hour, minute, second);
     fprintf (stderr, " (%.5lf%s, %.5lf%s);", latitude, deg_glyph, longitude, deg_glyph);
 
     //string manip for ncurses terminal display
-    sprintf (locnstr, "NMEA / LOCN; Source: %d ", source);
+    sprintf (locnstr, "NMEA / LOCN; Source: %s ", src_s);
     sprintf (latstr, "(%.5lf%s, ", latitude, deg_glyph);
     sprintf (lonstr, "%.5lf%s)", longitude, deg_glyph);
     sprintf (state->dmr_lrrp_gps[slot], "%s%s%s", locnstr, latstr, lonstr);
