@@ -69,7 +69,7 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
   //will play silence while this runs if no voice present
 
   int i;
-  uint8_t encL, encR;
+  uint8_t muteL, muteR;
   float stereo_samp1[320]; //8k 2-channel stereo interleave mix
   float stereo_samp2[320]; //8k 2-channel stereo interleave mix
   float stereo_samp3[320]; //8k 2-channel stereo interleave mix
@@ -78,30 +78,33 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
   memset (stereo_samp2, 0.0f, sizeof(stereo_samp2));
   memset (stereo_samp3, 0.0f, sizeof(stereo_samp3));
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto FS3_END;
+
   //dmr enc checkdown for whether or not to fill the stereo sample or not for playback or writing
-  encL = encR = 0;
-  encL = (state->dmr_so  >> 6) & 0x1;
-  encR = (state->dmr_soR >> 6) & 0x1;
+  muteL = muteR = 0;
+  muteL = (state->dmr_so  >> 6) & 0x1;
+  muteR = (state->dmr_soR >> 6) & 0x1;
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0)
     {
       if (state->K != 0 || state->K1 != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
       else if (state->vtx_key_loaded == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x02 || state->payload_algid == 0x20 || state->payload_algid == 0x21 || state->payload_algid == 0x22)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x24 || state->payload_algid == 0x25)
@@ -109,7 +112,7 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid >= 0x31 && state->payload_algid <= 0x3A)
@@ -117,36 +120,36 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x26)
     {
       if (state->straight_ks == 0x26)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
 
-  if (encR)
+  if (muteR)
   {
     if (state->payload_algidR == 0)
     {
       if (state->K != 0 || state->K1 != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
       else if (state->vtx_key_loaded == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x02 ||state->payload_algidR == 0x20 ||state->payload_algidR == 0x21 || state->payload_algidR == 0x22)
     {
       if (state->RR != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x24 || state->payload_algidR == 0x25)
@@ -154,7 +157,7 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR >= 0x31 && state->payload_algidR <= 0x3A)
@@ -162,29 +165,29 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x26)
     {
       if (state->straight_ks == 0x26)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
   }
 
   //debug disable enc check for AES testing
-  // encL = 0;
-  // encR = 0;
+  // muteL = 0;
+  // muteR = 0;
 
   //TODO: add option to bypass enc with a toggle as well
 
-  //CHEAT: Using the slot on/off, use that to set encL or encR back on
+  //CHEAT: Using the slot on/off, use that to set muteL or muteR back on
   //as a simple way to turn off voice synthesis in a particular slot
   //its not really 'disabled', we just aren't playing it
-  if (opts->slot1_on == 0) encL = 1;
-  if (opts->slot2_on == 0) encR = 1;
+  if (opts->slot1_on == 0) muteL = 1;
+  if (opts->slot2_on == 0) muteR = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -218,15 +221,27 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
-  if (strcmp(modeR, "B") == 0) encR = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+  if (strcmp(modeR, "B") == 0) muteR = 1;
+
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
+  if (state->gi[1] == 0 && opts->trunk_tune_group_calls == 0)   muteR = 1;
+  if (state->gi[1] == 1 && opts->trunk_tune_private_calls == 0) muteR = 1;
+  if ((opts->dmr_stereo == 1 || opts->dmr_mono == 1) &&
+      (opts->trunk_tune_group_calls == 0 || opts->trunk_tune_private_calls == 0))
+  {
+    if (state->gi[0] == -1) muteL = 1;
+    if (state->gi[1] == -1) muteR = 1;
+  }
 
   //if TG Hold in place, mute anything but that TG #132
-  if (state->tg_hold != 0 && state->tg_hold != TGL) encL = 1;
-  if (state->tg_hold != 0 && state->tg_hold != TGR) encR = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGL) muteL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGR) muteR = 1;
   //likewise, override and unmute if TG hold matches TG
-  if (state->tg_hold != 0 && state->tg_hold == TGL) encL = 0;
-  if (state->tg_hold != 0 && state->tg_hold == TGR) encR = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGL) muteL = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGR) muteR = 0;
 
   //run autogain on the f_ buffers
   agf (opts, state, state->f_l4[0],0);
@@ -236,33 +251,36 @@ void playSynthesizedVoiceFS3 (dsd_opts * opts, dsd_state * state)
   agf (opts, state, state->f_l4[2],0);
   agf (opts, state, state->f_r4[2],1);
 
+  if (ambe_hw_was_frame_muted(0)) muteL = 1;
+  if (ambe_hw_was_frame_muted(1)) muteR = 1;
+
   //interleave left and right channels from the temp (float) buffer with makeshift 'volume' decimation
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+0] = state->f_l4[0][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp1[i*2+1] = state->f_r4[0][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp2[i*2+0] = state->f_l4[1][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp2[i*2+1] = state->f_r4[1][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp3[i*2+0] = state->f_l4[2][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp3[i*2+1] = state->f_r4[2][i];
   }
 
   //at this point, if both channels are still flagged as enc, then we can skip all playback/writing functions
-  if (encL && encR)
+  if (muteL && muteR)
     goto FS3_END;
 
   if (opts->audio_out_type == 0) //Pulse Audio
@@ -345,7 +363,7 @@ void playSynthesizedVoiceFS4 (dsd_opts * opts, dsd_state * state)
   //NOTE: This will run for every TS % 2, except on SACCH inverted slots (10 and 11)
   //WIP: Get the real TS number out of the P25p2 frame, and not our ts_counter values
 
-  int i, encL, encR;
+  int i, muteL, muteR;
   float stereo_samp1[320]; //8k 2-channel stereo interleave mix
   float stereo_samp2[320]; //8k 2-channel stereo interleave mix
   float stereo_samp3[320]; //8k 2-channel stereo interleave mix
@@ -353,69 +371,72 @@ void playSynthesizedVoiceFS4 (dsd_opts * opts, dsd_state * state)
 
   float empty[320]; //this is used to see if we want to play a single 2v or double 2v or not
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto END_FS4;
+
   //p25p2 enc checkdown for whether or not to fill the stereo sample or not for playback or writing
-  encL = encR = 1;
+  muteL = muteR = 1;
   if (state->payload_algid == 0 || state->payload_algid == 0x80)
-    encL = 0;
+    muteL = 0;
   if (state->payload_algidR == 0 || state->payload_algidR == 0x80)
-    encR = 0;
+    muteR = 0;
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0xAA)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x81)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x84 || state->payload_algid == 0x89)
     {
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
 
-  if (encR)
+  if (muteR)
   {
     if (state->payload_algidR == 0xAA)
     {
       if (state->RR != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x81)
     {
       if (state->R != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x84 || state->payload_algidR == 0x89)
     {
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
   }
 
-  //CHEAT: Using the slot on/off, use that to set encL or encR back on
+  //CHEAT: Using the slot on/off, use that to set muteL or muteR back on
   //as a simple way to turn off voice synthesis in a particular slot
   //its not really 'disabled', we just aren't playing it
-  if (opts->slot1_on == 0) encL = 1;
-  if (opts->slot2_on == 0) encR = 1;
+  if (opts->slot1_on == 0) muteL = 1;
+  if (opts->slot2_on == 0) muteR = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -449,15 +470,21 @@ void playSynthesizedVoiceFS4 (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
-  if (strcmp(modeR, "B") == 0) encR = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+  if (strcmp(modeR, "B") == 0) muteR = 1;
+
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
+  if (state->gi[1] == 0 && opts->trunk_tune_group_calls == 0)   muteR = 1;
+  if (state->gi[1] == 1 && opts->trunk_tune_private_calls == 0) muteR = 1;
 
   //if TG Hold in place, mute anything but that TG #132
-  if (state->tg_hold != 0 && state->tg_hold != TGL) encL = 1;
-  if (state->tg_hold != 0 && state->tg_hold != TGR) encR = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGL) muteL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGR) muteR = 1;
   //likewise, override and unmute if TG hold matches TG
-  if (state->tg_hold != 0 && state->tg_hold == TGL) encL = 0;
-  if (state->tg_hold != 0 && state->tg_hold == TGR) encR = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGL) muteL = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGR) muteR = 0;
 
   memset (stereo_samp1, 0.0f, sizeof(stereo_samp1));
   memset (stereo_samp2, 0.0f, sizeof(stereo_samp2));
@@ -477,40 +504,43 @@ void playSynthesizedVoiceFS4 (dsd_opts * opts, dsd_state * state)
   agf (opts, state, state->f_r4[3],1);
   agf (opts, state, empty,2); //running empty may invalidate the memcmp, ideally both this empty and an empty f_ should come out with the same result anyways
 
+  if (ambe_hw_was_frame_muted(0)) muteL = 1;
+  if (ambe_hw_was_frame_muted(1)) muteR = 1;
+
   //interleave left and right channels from the temp (float) buffer with makeshift 'volume' decimation
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+0] = state->f_l4[0][i]; // / ((float) 480.0f*10.0f)
-    if (!encR)
+    if (!muteR)
       stereo_samp1[i*2+1] = state->f_r4[0][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp2[i*2+0] = state->f_l4[1][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp2[i*2+1] = state->f_r4[1][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp3[i*2+0] = state->f_l4[2][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp3[i*2+1] = state->f_r4[2][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp4[i*2+0] = state->f_l4[3][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp4[i*2+1] = state->f_r4[3][i];
   }
 
-  if (encL && encR)
+  if (muteL && muteR)
     goto END_FS4;
 
   if (opts->audio_out_type == 0) //Pulse Audio
@@ -586,45 +616,48 @@ void playSynthesizedVoiceFS (dsd_opts * opts, dsd_state * state)
 {
 
   int i;
-  int encL;
+  int muteL;
   float stereo_samp1[320]; //8k 2-channel stereo interleave mix
 
   memset (stereo_samp1, 0.0f, sizeof(stereo_samp1));
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto FS_END;
+
   //TODO: ENC Check on P25p1, DMR MS, etc
-  encL = 0;
+  muteL = 0;
 
   //Enc Checkdown -- P25p1 when run with -ft -y switch
   if (state->synctype == 0 || state->synctype == 1)
   {
     if (state->payload_algid != 0 && state->payload_algid != 0x80)
     {
-      encL = 1;
+      muteL = 1;
     }
   }
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0xAA || state->payload_algid == 0x81 || state->payload_algid == 0x9F)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x84 || state->payload_algid == 0x89 || state->payload_algid == 0x83)
     {
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
 
   //TODO: add option to bypass enc with a toggle as well
 
-  if (opts->slot1_on == 0) encL = 1;
+  if (opts->slot1_on == 0) muteL = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -647,28 +680,32 @@ void playSynthesizedVoiceFS (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
 
   //if TG Hold in place, mute anything but that TG #132
-  if (state->tg_hold != 0 && state->tg_hold != TGL) encL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGL) muteL = 1;
   //likewise, override and unmute if TG hold matches TG
-  if (state->tg_hold != 0 && state->tg_hold == TGL) encL = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGL) muteL = 0;
 
   //run autogain on the f_ buffers
   agf (opts, state, state->f_l,0);
 
   //at this point, if both channels are still flagged as enc, then we can skip all playback/writing functions
-  if (encL)
+  if (muteL || ambe_hw_was_frame_muted(0))
     goto FS_END;
 
   //interleave left and right channels from the temp (float) buffer with makeshift 'volume' decimation
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+0] = state->f_l[i] * 0.5f;
 
     //test loading right side with same
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+1] = state->f_l[i] * 0.5f;
   }
 
@@ -720,6 +757,8 @@ void playSynthesizedVoiceFS (dsd_opts * opts, dsd_state * state)
 
 void playSynthesizedVoiceFM (dsd_opts * opts, dsd_state * state)
 {
+  if (dmr_lcn_finder_is_audio_muted(opts) || ambe_hw_was_frame_muted(0))
+    goto vfm_end;
 
   agf(opts, state, state->f_l,0);
 
@@ -727,38 +766,38 @@ void playSynthesizedVoiceFM (dsd_opts * opts, dsd_state * state)
   // for (int i = 0; i < 160; i++)
   //   state->f_l[i] *= 0.5f;
 
-  int encL = 0;
+  int muteL = 0;
 
   //Enc Checkdown -- P25p1 when run with -ft -y switch
   if (state->synctype == 0 || state->synctype == 1)
   {
     if (state->payload_algid != 0 && state->payload_algid != 0x80)
     {
-      encL = 1;
+      muteL = 1;
     }
   }
 
   //NXDN
   if (state->nxdn_cipher_type != 0)
   {
-    encL = 1;
+    muteL = 1;
   }
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0xAA || state->payload_algid == 0x81 || state->payload_algid == 0x83 || state->payload_algid == 0x9F || state->nxdn_cipher_type == 0x1 || state->nxdn_cipher_type == 0x2)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x84 || state->payload_algid == 0x89 || state->nxdn_cipher_type == 0x3)
     {
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid >= 0x31 && state->payload_algid <= 0x3A)
@@ -766,14 +805,14 @@ void playSynthesizedVoiceFM (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algidR == 0x26)
     {
       if (state->straight_ks == 0x26)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
@@ -801,14 +840,18 @@ void playSynthesizedVoiceFM (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
 
   //if TG Hold in place, mute anything but that TG #132
-  if (state->tg_hold != 0 && state->tg_hold != TGL) encL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGL) muteL = 1;
   //likewise, override and unmute if TG hold matches TG
-  if (state->tg_hold != 0 && state->tg_hold == TGL) encL = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGL) muteL = 0;
 
-  if (encL == 1)
+  if (muteL == 1)
     goto vfm_end;
 
   if (opts->slot1_on == 0)
@@ -848,10 +891,19 @@ void playSynthesizedVoiceMS (dsd_opts * opts, dsd_state * state)
   //debug
   // fprintf (stderr, " L LEN: %d", len);
 
-  short mono_samp[len];
-  memset (mono_samp, 0, len*sizeof(short));
+  short mono_samp[len > 0 ? len : 1];
+  memset (mono_samp, 0, sizeof(mono_samp));
 
-  if (opts->slot1_on == 0)
+  int muteL = 0;
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
+  if ((opts->dmr_stereo == 1 || opts->dmr_mono == 1) && state->gi[0] == -1 &&
+      (opts->trunk_tune_group_calls == 0 || opts->trunk_tune_private_calls == 0))
+    muteL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != (uint32_t)state->lasttg) muteL = 1;
+  if (state->tg_hold != 0 && state->tg_hold == (uint32_t)state->lasttg) muteL = 0;
+
+  if (len == 0 || opts->slot1_on == 0 || dmr_lcn_finder_is_audio_muted(opts) || muteL == 1 || ambe_hw_was_frame_muted(0))
     goto MS_END;
 
   if (len == 160)
@@ -934,10 +986,19 @@ void playSynthesizedVoiceMSR (dsd_opts * opts, dsd_state * state)
   //debug
   // fprintf (stderr, " R LEN: %d", len);
 
-  short mono_samp[len];
-  memset (mono_samp, 0, len*sizeof(short));
+  short mono_samp[len > 0 ? len : 1];
+  memset (mono_samp, 0, sizeof(mono_samp));
 
-  if (opts->slot2_on == 0)
+  int muteR = 0;
+  if (state->gi[1] == 0 && opts->trunk_tune_group_calls == 0)   muteR = 1;
+  if (state->gi[1] == 1 && opts->trunk_tune_private_calls == 0) muteR = 1;
+  if ((opts->dmr_stereo == 1 || opts->dmr_mono == 1) && state->gi[1] == -1 &&
+      (opts->trunk_tune_group_calls == 0 || opts->trunk_tune_private_calls == 0))
+    muteR = 1;
+  if (state->tg_hold != 0 && state->tg_hold != (uint32_t)state->lasttgR) muteR = 1;
+  if (state->tg_hold != 0 && state->tg_hold == (uint32_t)state->lasttgR) muteR = 0;
+
+  if (len == 0 || opts->slot2_on == 0 || dmr_lcn_finder_is_audio_muted(opts) || muteR == 1 || ambe_hw_was_frame_muted(1))
     goto MS_ENDR;
 
   if (len == 160)
@@ -1016,43 +1077,46 @@ void playSynthesizedVoiceSS (dsd_opts * opts, dsd_state * state)
 {
 
   int i;
-  int encL;
+  int muteL;
   short stereo_samp1[320]; //8k 2-channel stereo interleave mix
   memset (stereo_samp1, 0, sizeof(stereo_samp1));
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto SSM_END;
+
   //enc checkdown for whether or not to fill the stereo sample or not for playback or writing
-  encL = 0;
+  muteL = 0;
 
   //Enc Checkdown -- P25p1 when run with -ft switch
   if (state->synctype == 0 || state->synctype == 1)
   {
     if (state->payload_algid != 0 && state->payload_algid != 0x80)
     {
-      encL = 1;
+      muteL = 1;
     }
   }
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0xAA || state->payload_algid == 0x81 || state->payload_algid == 0x9F || state->payload_algid == 0x83)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x84 || state->payload_algid == 0x89)
     {
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
   //TODO: add option to bypass enc with a toggle as well
 
-  if (opts->slot1_on == 0) encL = 1;
+  if (opts->slot1_on == 0) muteL = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -1075,12 +1139,16 @@ void playSynthesizedVoiceSS (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
 
   //if TG Hold in place, mute anything but that TG #132
-  if (state->tg_hold != 0 && state->tg_hold != TGL) encL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGL) muteL = 1;
   //likewise, override and unmute if TG hold matches TG
-  if (state->tg_hold != 0 && state->tg_hold == TGL) encL = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGL) muteL = 0;
 
   //test hpf
   if (opts->use_hpf_d == 1)
@@ -1089,17 +1157,17 @@ void playSynthesizedVoiceSS (dsd_opts * opts, dsd_state * state)
   //interleave left and right channels from the short storage area
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+0] = state->s_l[i] / 1;
 
     //testing double left and right channel
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+1] = state->s_l[i] / 1;
 
   }
 
   //at this point, if still flagged as enc, then we can skip all playback/writing functions
-  if (encL)
+  if (muteL || ambe_hw_was_frame_muted(0))
     goto SSM_END;
 
   if (opts->audio_out_type == 0) //Pulse Audio
@@ -1153,7 +1221,7 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   //will play silence while this runs if no voice present
 
   int i;
-  uint8_t encL, encR;
+  uint8_t muteL, muteR;
   short stereo_samp1[320]; //8k 2-channel stereo interleave mix
   short stereo_samp2[320]; //8k 2-channel stereo interleave mix
   short stereo_samp3[320]; //8k 2-channel stereo interleave mix
@@ -1162,30 +1230,33 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   memset (stereo_samp2, 0, sizeof(stereo_samp2));
   memset (stereo_samp3, 0, sizeof(stereo_samp3));
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto SS3_END;
+
   //dmr enc checkdown for whether or not to fill the stereo sample or not for playback or writing
-  encL = encR = 0;
-  encL = (state->dmr_so  >> 6) & 0x1;
-  encR = (state->dmr_soR >> 6) & 0x1;
+  muteL = muteR = 0;
+  muteL = (state->dmr_so  >> 6) & 0x1;
+  muteR = (state->dmr_soR >> 6) & 0x1;
 
  //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0)
     {
       if (state->K != 0 || state->K1 != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
       else if (state->vtx_key_loaded == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x02 || state->payload_algid == 0x20 || state->payload_algid == 0x21 || state->payload_algid == 0x22)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x24 || state->payload_algid == 0x25)
@@ -1193,7 +1264,7 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid >= 0x31 && state->payload_algid <= 0x3A)
@@ -1201,36 +1272,36 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x26)
     {
       if (state->straight_ks == 0x26)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
 
-  if (encR)
+  if (muteR)
   {
     if (state->payload_algidR == 0)
     {
       if (state->K != 0 || state->K1 != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
       else if (state->vtx_key_loaded == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x02 ||state->payload_algidR == 0x20 ||state->payload_algidR == 0x21 || state->payload_algidR == 0x22)
     {
       if (state->RR != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x24 || state->payload_algidR == 0x25)
@@ -1238,7 +1309,7 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR >= 0x31 && state->payload_algidR <= 0x3A)
@@ -1246,28 +1317,28 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
       //going to need a better check for this later on, or seperated keys or something
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x26)
     {
       if (state->straight_ks == 0x26)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
   }
 
   //debug for AES
-  // encL = encR = 0;
+  // muteL = muteR = 0;
 
   //TODO: add option to bypass enc with a toggle as well
 
-  //CHEAT: Using the slot on/off, use that to set encL or encR back on
+  //CHEAT: Using the slot on/off, use that to set muteL or muteR back on
   //as a simple way to turn off voice synthesis in a particular slot
   //its not really 'disabled', we just aren't playing it
-  // if (opts->slot1_on == 0) encL = 1;
-  // if (opts->slot2_on == 0) encR = 1;
+  if (opts->slot1_on == 0) muteL = 1;
+  if (opts->slot2_on == 0) muteR = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -1301,8 +1372,8 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
-  if (strcmp(modeR, "B") == 0) encR = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+  if (strcmp(modeR, "B") == 0) muteR = 1;
 
   //check to see if we need to enable slot and toggle slot preference here
   //this method will always favor slot 2 (this is a patch anyways, so....meh)
@@ -1342,28 +1413,40 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   //   opts->slot_preference = 2;
   // }
 
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
+  if (state->gi[1] == 0 && opts->trunk_tune_group_calls == 0)   muteR = 1;
+  if (state->gi[1] == 1 && opts->trunk_tune_private_calls == 0) muteR = 1;
+  if ((opts->dmr_stereo == 1 || opts->dmr_mono == 1) &&
+      (opts->trunk_tune_group_calls == 0 || opts->trunk_tune_private_calls == 0))
+  {
+    if (state->gi[0] == -1) muteL = 1;
+    if (state->gi[1] == -1) muteR = 1;
+  }
+
   //if TG Hold in place, mute anything but that TG #132
   if (state->tg_hold != 0 && state->tg_hold != TGL)
-    encL = 1;
+    muteL = 1;
   if (state->tg_hold != 0 && state->tg_hold != TGR)
-    encR = 1;
+    muteR = 1;
 
   //likewise, override and unmute if TG hold matches TG (and turn on slot and set preference)
   if (state->tg_hold != 0 && state->tg_hold == TGL)
   {
-    encL = 0;
+    muteL = 0;
     opts->slot1_on = 1;
     opts->slot_preference = 0;
   }
   else if (state->tg_hold != 0 && state->tg_hold == TGR)
   {
-    encR = 0;
+    muteR = 0;
     opts->slot2_on = 1;
     opts->slot_preference = 1;
   }
   else //otherwise, reset slot preference to either or (both slots enabled)
   {
-    opts->slot_preference = 2;
+    if (state->tg_hold != 0) opts->slot_preference = 2;
   }
 
   //test hpf
@@ -1382,20 +1465,22 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   #define DMR_STEREO_OUTPUT
 
   #ifdef DMR_STEREO_OUTPUT
-  if (encL) memset (state->s_l4, 0, sizeof(state->s_l4));
-  if (encR) memset (state->s_r4, 0, sizeof(state->s_r4));
+  if (ambe_hw_was_frame_muted(0)) muteL = 1;
+  if (ambe_hw_was_frame_muted(1)) muteR = 1;
+  if (muteL) memset (state->s_l4, 0, sizeof(state->s_l4));
+  if (muteR) memset (state->s_r4, 0, sizeof(state->s_r4));
   //this is for playing single voice over both channels, or when to keep them seperated
-  if (opts->slot1_on == 0 && opts->slot2_on == 1 && encR == 0) //slot 1 is hard off and slot 2 is on
+  if (muteL == 1 && muteR == 0) //slot 1 is muted/off and slot 2 is active
     memcpy (state->s_l4, state->s_r4, sizeof(state->s_l4)); //copy right to left
-  else if (opts->slot1_on == 1 && opts->slot2_on == 0 && encL == 0) //slot 2 is hard off and slot 1 is on
+  else if (muteL == 0 && muteR == 1) //slot 2 is muted/off and slot 1 is active
     memcpy (state->s_r4, state->s_l4, sizeof(state->s_r4)); //copy left to right
-  else if (opts->slot_preference == 0 && state->dmrburstL == 16 && encL == 0) //slot 1 is preferred, and voice in slot 1
+  else if (opts->slot_preference == 0 && state->dmrburstL == 16 && muteL == 0) //slot 1 is preferred, and voice in slot 1
     memcpy (state->s_r4, state->s_l4, sizeof(state->s_r4)); //copy left to right
-  else if (opts->slot_preference == 1 && state->dmrburstR == 16 && encR == 0) //slot 2 is preferred, and voice in slot 2
+  else if (opts->slot_preference == 1 && state->dmrburstR == 16 && muteR == 0) //slot 2 is preferred, and voice in slot 2
     memcpy (state->s_l4, state->s_r4, sizeof(state->s_l4)); //copy right to left
-  else if (state->dmrburstL == 16 && state->dmrburstR != 16 && encL == 0) //voice in left, no voice in right
+  else if (state->dmrburstL == 16 && state->dmrburstR != 16 && muteL == 0) //voice in left, no voice in right
     memcpy (state->s_r4, state->s_l4, sizeof(state->s_r4)); //copy left to right
-  else if (state->dmrburstR == 16 && state->dmrburstL != 16 && encR == 0) //voice in right, no voice in left
+  else if (state->dmrburstR == 16 && state->dmrburstL != 16 && muteR == 0) //voice in right, no voice in left
     memcpy (state->s_l4, state->s_r4, sizeof(state->s_l4)); //copy right to left
   //else if voice in both, and both slots on, and no preference on slot, then regular stereo interleave (left and right channels)
 
@@ -1417,12 +1502,12 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   //check this last
   if (opts->slot1_on == 0 && opts->slot2_on == 0) //both slots are hard off, disable playback
   {
-    encL = 1;
-    encR = 1;
+    muteL = 1;
+    muteR = 1;
   }
 
   //at this point, if both channels are still flagged as enc, then we can skip all playback/writing functions
-  if (encL && encR)
+  if (muteL && muteR)
     goto SS3_END;
 
   //test hpf
@@ -1442,12 +1527,12 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   {
     #ifdef DMR_STEREO_OUTPUT
     #else
-    if (!encL)
+    if (!muteL)
     #endif
       stereo_samp1[i*2+0] = state->s_l4[0][i];
     #ifdef DMR_STEREO_OUTPUT
     #else
-    if (!encR)
+    if (!muteR)
     #endif
       stereo_samp1[i*2+1] = state->s_r4[0][i];
   }
@@ -1456,12 +1541,12 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   {
     #ifdef DMR_STEREO_OUTPUT
     #else
-    if (!encL)
+    if (!muteL)
     #endif
       stereo_samp2[i*2+0] = state->s_l4[1][i];
     #ifdef DMR_STEREO_OUTPUT
     #else
-    if (!encR)
+    if (!muteR)
     #endif
       stereo_samp2[i*2+1] = state->s_r4[1][i];
   }
@@ -1470,12 +1555,12 @@ void playSynthesizedVoiceSS3 (dsd_opts * opts, dsd_state * state)
   {
     #ifdef DMR_STEREO_OUTPUT
     #else
-    if (!encL)
+    if (!muteL)
     #endif
       stereo_samp3[i*2+0] = state->s_l4[2][i];
     #ifdef DMR_STEREO_OUTPUT
     #else
-    if (!encR)
+    if (!muteR)
     #endif
       stereo_samp3[i*2+1] = state->s_r4[2][i];
   }
@@ -1547,7 +1632,7 @@ void playSynthesizedVoiceSS4 (dsd_opts * opts, dsd_state * state)
   //will play silence while this runs if no voice present
 
   int i;
-  uint8_t encL, encR;
+  uint8_t muteL, muteR;
   short stereo_samp1[320]; //8k 2-channel stereo interleave mix
   short stereo_samp2[320]; //8k 2-channel stereo interleave mix
   short stereo_samp3[320]; //8k 2-channel stereo interleave mix
@@ -1563,60 +1648,63 @@ void playSynthesizedVoiceSS4 (dsd_opts * opts, dsd_state * state)
   memset (empty, 0, sizeof(empty));
   memset (empss, 0, sizeof(empss));
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto SS4_END;
+
   //p25p2 enc checkdown for whether or not to fill the stereo sample or not for playback or writing
-  encL = encR = 1;
+  muteL = muteR = 1;
   if (state->payload_algid == 0 || state->payload_algid == 0x80)
-    encL = 0;
+    muteL = 0;
   if (state->payload_algidR == 0 || state->payload_algidR == 0x80)
-    encR = 0;
+    muteR = 0;
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     if (state->payload_algid == 0xAA)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x81)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
     else if (state->payload_algid == 0x84 || state->payload_algid == 0x89)
     {
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
   }
 
-  if (encR)
+  if (muteR)
   {
     if (state->payload_algidR == 0xAA)
     {
       if (state->RR != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x81)
     {
       if (state->R != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
     else if (state->payload_algidR == 0x84 || state->payload_algidR == 0x89)
     {
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
   }
@@ -1624,11 +1712,11 @@ void playSynthesizedVoiceSS4 (dsd_opts * opts, dsd_state * state)
 
   //TODO: add option to bypass enc with a toggle as well
 
-  //CHEAT: Using the slot on/off, use that to set encL or encR back on
+  //CHEAT: Using the slot on/off, use that to set muteL or muteR back on
   //as a simple way to turn off voice synthesis in a particular slot
   //its not really 'disabled', we just aren't playing it
-  if (opts->slot1_on == 0) encL = 1;
-  if (opts->slot2_on == 0) encR = 1;
+  if (opts->slot1_on == 0) muteL = 1;
+  if (opts->slot2_on == 0) muteR = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -1662,15 +1750,21 @@ void playSynthesizedVoiceSS4 (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
-  if (strcmp(modeR, "B") == 0) encR = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+  if (strcmp(modeR, "B") == 0) muteR = 1;
+
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
+  if (state->gi[1] == 0 && opts->trunk_tune_group_calls == 0)   muteR = 1;
+  if (state->gi[1] == 1 && opts->trunk_tune_private_calls == 0) muteR = 1;
 
   //if TG Hold in place, mute anything but that TG #132
-  if (state->tg_hold != 0 && state->tg_hold != TGL) encL = 1;
-  if (state->tg_hold != 0 && state->tg_hold != TGR) encR = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGL) muteL = 1;
+  if (state->tg_hold != 0 && state->tg_hold != TGR) muteR = 1;
   //likewise, override and unmute if TG hold matches TG
-  if (state->tg_hold != 0 && state->tg_hold == TGL) encL = 0;
-  if (state->tg_hold != 0 && state->tg_hold == TGR) encR = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGL) muteL = 0;
+  if (state->tg_hold != 0 && state->tg_hold == TGR) muteR = 0;
 
   //test hpf
   if (opts->use_hpf_d == 1)
@@ -1690,41 +1784,44 @@ void playSynthesizedVoiceSS4 (dsd_opts * opts, dsd_state * state)
       hpf_dR(state, state->s_r4[3], 160);
   }
 
+  if (ambe_hw_was_frame_muted(0)) muteL = 1;
+  if (ambe_hw_was_frame_muted(1)) muteR = 1;
+
   //interleave left and right channels from the short storage area
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp1[i*2+0] = state->s_l4[0][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp1[i*2+1] = state->s_r4[0][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp2[i*2+0] = state->s_l4[1][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp2[i*2+1] = state->s_r4[1][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp3[i*2+0] = state->s_l4[2][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp3[i*2+1] = state->s_r4[2][i];
   }
 
   for (i = 0; i < 160; i++)
   {
-    if (!encL)
+    if (!muteL)
       stereo_samp4[i*2+0] = state->s_l4[3][i];
-    if (!encR)
+    if (!muteR)
       stereo_samp4[i*2+1] = state->s_r4[3][i];
   }
 
   //at this point, if both channels are still flagged as enc, then we can skip all playback/writing functions
-  if (encL && encR)
+  if (muteL && muteR)
     goto SS4_END;
 
   if (opts->audio_out_type == 0) //Pulse Audio
@@ -1811,7 +1908,7 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
   //exact implementation to be determined
 
   int i, j;
-  uint8_t encL, encR;
+  uint8_t muteL, muteR;
 
   short stereo_sf[18][320]; //8k 2-channel stereo interleave mix for full superframe
   // memset (stereo_sf, 1, 18*sizeof(short)); //I don't think 18*sizeof(short) was large enough, should probably be 18*320*sizeof(short)
@@ -1820,22 +1917,25 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
   short empty[320];
   memset (empty, 0, sizeof(empty));
 
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    goto SS18_END;
+
   //p25p2 enc checkdown for whether or not to fill the stereo sample or not for playback or writing
-  encL = encR = 1;
+  muteL = muteR = 1;
   if (state->payload_algid == 0 || state->payload_algid == 0x80)
-    encL = 0;
+    muteL = 0;
   if (state->payload_algidR == 0 || state->payload_algidR == 0x80)
-    encR = 0;
+    muteR = 0;
 
   //checkdown to see if we can lift the 'mute' if a key is available
-  if (encL)
+  if (muteL)
   {
     //RC4 or DES
     if (state->payload_algid == 0xAA || state->payload_algid == 0x81)
     {
       if (state->R != 0)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
 
@@ -1844,20 +1944,20 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
     {
       if (state->aes_key_loaded[0] == 1)
       {
-        encL = 0;
+        muteL = 0;
       }
     }
 
   }
 
-  if (encR)
+  if (muteR)
   {
     //RC4 or DES
     if (state->payload_algidR == 0xAA || state->payload_algidR == 0x81)
     {
       if (state->RR != 0)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
 
@@ -1866,15 +1966,18 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
     {
       if (state->aes_key_loaded[1] == 1)
       {
-        encR = 0;
+        muteR = 0;
       }
     }
 
   }
 
   //debug, unmute both slots
-  // encL = 0;
-  // encR = 0;
+  // muteL = 0;
+  // muteR = 0;
+
+  if (opts->slot1_on == 0) muteL = 1;
+  if (opts->slot2_on == 0) muteR = 1;
 
   //WIP: Mute if on B list (or not W list)
   char modeL[8];
@@ -1909,8 +2012,8 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
   }
 
   //flag either left or right as 'enc' to mute if B
-  if (strcmp(modeL, "B") == 0) encL = 1;
-  if (strcmp(modeR, "B") == 0) encR = 1;
+  if (strcmp(modeL, "B") == 0) muteL = 1;
+  if (strcmp(modeR, "B") == 0) muteR = 1;
 
   //check to see if we need to enable slot and toggle slot preference here
   //this method will always favor slot 2 (this is a patch anyways, so....meh)
@@ -1950,28 +2053,34 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
   //   opts->slot_preference = 2;
   // }
 
+  //mute locked-out group or private call types unless overridden by TG hold
+  if (state->gi[0] == 0 && opts->trunk_tune_group_calls == 0)   muteL = 1;
+  if (state->gi[0] == 1 && opts->trunk_tune_private_calls == 0) muteL = 1;
+  if (state->gi[1] == 0 && opts->trunk_tune_group_calls == 0)   muteR = 1;
+  if (state->gi[1] == 1 && opts->trunk_tune_private_calls == 0) muteR = 1;
+
   //if TG Hold in place, mute anything but that TG #132
   if (state->tg_hold != 0 && state->tg_hold != TGL)
-    encL = 1;
+    muteL = 1;
   if (state->tg_hold != 0 && state->tg_hold != TGR)
-    encR = 1;
+    muteR = 1;
 
   //likewise, override and unmute if TG hold matches TG (and turn on slot and set preference)
   if (state->tg_hold != 0 && state->tg_hold == TGL)
   {
-    encL = 0;
+    muteL = 0;
     opts->slot1_on = 1;
     opts->slot_preference = 0;
   }
   else if (state->tg_hold != 0 && state->tg_hold == TGR)
   {
-    encR = 0;
+    muteR = 0;
     opts->slot2_on = 1;
     opts->slot_preference = 1;
   }
   else //otherwise, reset slot preference to either or (both slots enabled)
   {
-    opts->slot_preference = 2;
+    if (state->tg_hold != 0) opts->slot_preference = 2;
   }
 
   //run hpf_d filter, if enabled
@@ -1988,20 +2097,22 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
   #define P2_STEREO_OUTPUT
 
   #ifdef P2_STEREO_OUTPUT
-  if (encL) memset (state->s_l4, 0, sizeof(state->s_l4));
-  if (encR) memset (state->s_r4, 0, sizeof(state->s_r4));
+  if (ambe_hw_was_frame_muted(0)) muteL = 1;
+  if (ambe_hw_was_frame_muted(1)) muteR = 1;
+  if (muteL) memset (state->s_l4, 0, sizeof(state->s_l4));
+  if (muteR) memset (state->s_r4, 0, sizeof(state->s_r4));
   //this is for playing single voice over both channels, or when to keep them seperated
-  if (opts->slot1_on == 0 && opts->slot2_on == 1 && encR == 0) //slot 1 is hard off and slot 2 is on
+  if (muteL == 1 && muteR == 0) //slot 1 is muted/off and slot 2 is active
     memcpy (state->s_l4, state->s_r4, sizeof(state->s_l4)); //copy right to left
-  else if (opts->slot1_on == 1 && opts->slot2_on == 0 && encL == 0) //slot 2 is hard off and slot 1 is on
+  else if (muteL == 0 && muteR == 1) //slot 2 is muted/off and slot 1 is active
     memcpy (state->s_r4, state->s_l4, sizeof(state->s_r4)); //copy left to right
-  else if (opts->slot_preference == 0 && state->dmrburstL == 21 && encL == 0) //slot 1 is preferred, and voice in slot 1
+  else if (opts->slot_preference == 0 && state->dmrburstL == 21 && muteL == 0) //slot 1 is preferred, and voice in slot 1
     memcpy (state->s_r4, state->s_l4, sizeof(state->s_r4)); //copy left to right
-  else if (opts->slot_preference == 1 && state->dmrburstR == 21 && encR == 0) //slot 2 is preferred, and voice in slot 2
+  else if (opts->slot_preference == 1 && state->dmrburstR == 21 && muteR == 0) //slot 2 is preferred, and voice in slot 2
     memcpy (state->s_l4, state->s_r4, sizeof(state->s_l4)); //copy right to left
-  else if (state->dmrburstL == 21 && state->dmrburstR != 21 && encL == 0) //voice in left, no voice in right
+  else if (state->dmrburstL == 21 && state->dmrburstR != 21 && muteL == 0) //voice in left, no voice in right
     memcpy (state->s_r4, state->s_l4, sizeof(state->s_r4)); //copy left to right
-  else if (state->dmrburstR == 21 && state->dmrburstL != 21 && encR == 0) //voice in right, no voice in left
+  else if (state->dmrburstR == 21 && state->dmrburstL != 21 && muteR == 0) //voice in right, no voice in left
     memcpy (state->s_l4, state->s_r4, sizeof(state->s_l4)); //copy right to left
   //else if voice in both, and both slots on, and no preference on slot, then regular stereo interleave (left and right channels)
 
@@ -2023,12 +2134,12 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
   //check this last
   if (opts->slot1_on == 0 && opts->slot2_on == 0) //both slots are hard off, disable playback
   {
-    encL = 1;
-    encR = 1;
+    muteL = 1;
+    muteR = 1;
   }
 
   //at this point, if both channels are still flagged as enc, then we can skip all playback/writing functions
-  if (encL && encR)
+  if (muteL && muteR)
     goto SS18_END;
 
   //interleave left and right channels from the short storage area
@@ -2038,12 +2149,12 @@ void playSynthesizedVoiceSS18 (dsd_opts * opts, dsd_state * state)
     {
       #ifdef P2_STEREO_OUTPUT
       #else
-      if (!encL)
+      if (!muteL)
       #endif
         stereo_sf[j][i*2+0] = state->s_l4[j][i];
       #ifdef P2_STEREO_OUTPUT
       #else
-      if (!encR)
+      if (!muteR)
       #endif
         stereo_sf[j][i*2+1] = state->s_r4[j][i];
     }
@@ -2153,6 +2264,22 @@ void agf (dsd_opts * opts, dsd_state * state, float samp[160], int slot)
   run = 1;
   float empty[160];
   memset (empty, 0.0f, sizeof(empty));
+
+  if (ambe_hw_is_slot_hw_decoded(slot))
+  {
+    float hw_gain = (opts->audio_gain > 0) ? (opts->audio_gain / 25.0f) : 1.0f;
+    if (slot == 0)
+      state->aout_gain = (opts->audio_gain > 0) ? opts->audio_gain : 25.0f;
+    else
+      state->aout_gainR = (opts->audio_gain > 0) ? opts->audio_gain : 25.0f;
+    for (i = 0; i < 160; i++)
+    {
+      samp[i] = ((samp[i] * 25.0f) / 32768.0f) * hw_gain;
+      if (samp[i] > 1.0f) samp[i] = 1.0f;
+      if (samp[i] < -1.0f) samp[i] = -1.0f;
+    }
+    return;
+  }
 
   float mmax = 0.90f;
   float mmin = -0.90f;
@@ -2305,6 +2432,8 @@ void analog_gain (dsd_opts * opts, dsd_state * state, short * input, int len)
 void beeper (dsd_opts * opts, dsd_state * state, int lr, int id, int ad, int len)
 {
   UNUSED(state);
+  if (dmr_lcn_finder_is_audio_muted(opts))
+    return;
   int i, j, n;
   //use lr as left or right channel designation in stereo config
   float samp_f[160];  //mono float sample

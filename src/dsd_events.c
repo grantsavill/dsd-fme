@@ -82,7 +82,7 @@ void push_event_history (Event_History_I * event_struct)
     sprintf (event_struct->Event_History_Items[i].t_mode, "%s", event_struct->Event_History_Items[i-1].t_mode);
     sprintf (event_struct->Event_History_Items[i].s_mode, "%s", event_struct->Event_History_Items[i-1].s_mode);
     event_struct->Event_History_Items[i].channel = event_struct->Event_History_Items[i-1].channel;
-    event_struct->Event_History_Items[i].event_time = event_struct->Event_History_Items[i+1].event_time;
+    event_struct->Event_History_Items[i].event_time = event_struct->Event_History_Items[i-1].event_time;
 
     memcpy  (event_struct->Event_History_Items[i].pdu, event_struct->Event_History_Items[i-1].pdu, sizeof(event_struct->Event_History_Items[0].pdu));
     sprintf (event_struct->Event_History_Items[i].sysid_string, "%s", event_struct->Event_History_Items[i-1].sysid_string);
@@ -121,9 +121,75 @@ void write_event_to_log_file (dsd_opts * opts, dsd_state * state, uint8_t slot, 
   fclose (event_log_file);
 }
 
+static int dmr_is_live_synctype (int synctype)
+{
+  return (synctype == 10 || synctype == 11 || synctype == 12 || synctype == 13 ||
+          synctype == 32 || synctype == 33 || synctype == 34);
+}
+
+static int dmr_slot_has_call_burst (const dsd_state * state, uint8_t slot)
+{
+  uint8_t burst = (slot == 0) ? state->dmrburstL : state->dmrburstR;
+  return (burst == 0 || burst == 1 || burst == 2 || burst == 16 || state->dmr_hangtime[slot]);
+}
+
+static void dmr_format_channel_label (const dsd_state * state, uint32_t chan, char * out, size_t out_sz)
+{
+  if (out == NULL || out_sz == 0)
+    return;
+  if (chan == 0 || state == NULL)
+  {
+    out[0] = '\0';
+    return;
+  }
+  if (strcmp(state->dmr_branding_sub, "Cap+ ") == 0 ||
+      strcmp(state->dmr_branding_sub, "XPT ") == 0 ||
+      state->dmr_rest_channel > 0)
+    snprintf(out, out_sz, "LSN: %u", chan);
+  else if (strncmp(state->dmr_site_parms, "TIII", 4) == 0 || state->dmr_t3_syscode != 0)
+    snprintf(out, out_sz, "LPCN: %u", chan);
+  else
+    snprintf(out, out_sz, "LCN: %u", chan);
+}
+
+static uint32_t dmr_resolve_event_channel (dsd_opts * opts, dsd_state * state, uint8_t slot, char * out, size_t out_sz)
+{
+  if (out != NULL && out_sz > 0)
+    out[0] = '\0';
+  if (opts == NULL || state == NULL)
+    return 0;
+
+  char raw[32] = "";
+  long int cur_f = trunk_get_current_freq(opts, state);
+  trunk_get_dmr_channel_str(opts, state, cur_f, raw, sizeof(raw));
+  int c1 = 0, c2 = 0;
+  if (sscanf(raw, "LPCN: %d", &c1) == 1 && c1 > 0)
+  {
+    if (out != NULL && out_sz > 0)
+      snprintf(out, out_sz, "LPCN: %u", (uint32_t)c1);
+    return (uint32_t)c1;
+  }
+  if (sscanf(raw, "LSN: %d/%d", &c1, &c2) == 2 && c1 > 0)
+  {
+    uint32_t lsn = (uint32_t)(c1 + (slot & 1));
+    if (out != NULL && out_sz > 0)
+      snprintf(out, out_sz, "LSN: %u", lsn);
+    return lsn;
+  }
+  if (sscanf(raw, "LCN: %d", &c1) == 1 && c1 > 0)
+  {
+    if (out != NULL && out_sz > 0)
+      snprintf(out, out_sz, "LCN: %u", (uint32_t)c1);
+    return (uint32_t)c1;
+  }
+  return 0;
+}
+
 // run once per loop to check for and push and update event history
 void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot)
 {
+  if (dmr_lcn_finder_blocks_trunking(opts))
+    return;
 
   //create a pointer to the current slot event history
   Event_History_I * event_struct = &state->event_history_s[slot];
@@ -141,6 +207,11 @@ void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot)
     source_id = state->lastsrc;
   else
     source_id = state->lastsrcR;
+
+  if (opts->playfiles == 0 && dmr_is_live_synctype(state->lastsynctype) &&
+      (last_source_id == 0 || event_struct->Event_History_Items[0].subtype == 6) &&
+      !dmr_slot_has_call_burst(state, slot))
+    source_id = 0;
 
   //if DMR BS or P25P2, then flag the swrite, so write can append slot value to event history log //|| state->lastsynctype == 32 || state->lastsynctype == 33 || state->lastsynctype == 34　MS
   if (state->lastsynctype == 10 || state->lastsynctype == 11 || state->lastsynctype == 12 || state->lastsynctype == 13)
@@ -202,7 +273,7 @@ void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot)
   }
 
   //call alert beep when new call detected
-  if (last_source_id == 0 && source_id != 0 && opts->call_alert == 1)
+  if (last_source_id == 0 && source_id != 0 && source_id != DMR_CC_GRANT_SRC && opts->call_alert == 1)
     beeper (opts, state, slot, 40, 86, 3);
   
   if (source_id != last_source_id && last_source_id != 0)
@@ -213,7 +284,7 @@ void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot)
 
     event_struct->Event_History_Items[0].write = 1; //written, or pushed at this point
 
-    if (opts->static_wav_file == 0)
+    if (opts->static_wav_file == 0 && last_source_id != DMR_CC_GRANT_SRC)
     {
 
       if (slot == 0 && opts->wav_out_f != NULL)
@@ -237,10 +308,11 @@ void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot)
     memset(state->ysf_txt, 0, sizeof(state->ysf_txt));
     memset(state->dstar_gps, 0, sizeof(state->dstar_gps));
     memset(state->dstar_txt, 0, sizeof(state->dstar_txt));
-    state->gi[slot] = -1; //return to an unset value
+    if (source_id == 0)
+      state->gi[slot] = -1; //return to an unset value only when call has cleared
 
     //end of voice call alert
-    if (opts->call_alert == 1)
+    if (opts->call_alert == 1 && last_source_id != DMR_CC_GRANT_SRC)
       beeper (opts, state, slot, 40, 86, 3);
   }
 
@@ -251,6 +323,8 @@ void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot)
 //features that update over time with embedded signalling, etc
 void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
 {
+  if (dmr_lcn_finder_blocks_trunking(opts))
+    return;
 
   //create a pointer to the current slot event history
   Event_History_I * event_struct = &state->event_history_s[slot];
@@ -290,6 +364,8 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
   uint32_t sys_id5 = 0;
 
   uint32_t channel = 0;
+  char dmr_chan_str[32];
+  dmr_chan_str[0] = '\0';
 
   uint8_t  enc    = 0;
   uint8_t  alg_id = 0;
@@ -330,6 +406,11 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
     mi = state->payload_miR;
   }
 
+  if (opts->playfiles == 0 && dmr_is_live_synctype(state->lastsynctype) &&
+      (event_struct->Event_History_Items[0].source_id == 0 || event_struct->Event_History_Items[0].subtype == 6) &&
+      !dmr_slot_has_call_burst(state, slot))
+    source_id = 0;
+
   //if P25 (if not P25, then these will all be zero anyways)
   sys_id1 = state->p2_wacn;
   sys_id2 = state->p2_sysid;
@@ -343,15 +424,55 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
     sprintf (sysid_string, "P25_%05X%03X%03X_%d_%d", sys_id1, sys_id2, sys_id3, sys_id4, sys_id5);
   else sprintf (sysid_string, "P25_%03X", sys_id3);
 
-  if (state->lastsynctype == 10 || state->lastsynctype == 11 || state->lastsynctype == 12 || state->lastsynctype == 13 ||
-     state->lastsynctype == 32 || state->lastsynctype == 33 || state->lastsynctype == 34                                  )
+  if (dmr_is_live_synctype(state->lastsynctype))
   {
-    sys_id1 = state->dmr_t3_syscode;
-    sys_id2 = state->dmr_color_code;
+    if (source_id == DMR_CC_GRANT_SRC)
+    {
+      channel = event_struct->Event_History_Items[0].channel;
+      if (channel > 0)
+        snprintf(dmr_chan_str, sizeof(dmr_chan_str), "LPCN: %u", channel);
+    }
+    else if (source_id != 0)
+    {
+      if (event_struct->Event_History_Items[0].source_id == source_id &&
+          event_struct->Event_History_Items[0].target_id == target_id &&
+          event_struct->Event_History_Items[0].systype == state->lastsynctype &&
+          event_struct->Event_History_Items[0].subtype != 6 &&
+          event_struct->Event_History_Items[0].channel != 0)
+      {
+        channel = event_struct->Event_History_Items[0].channel;
+        dmr_format_channel_label(state, channel, dmr_chan_str, sizeof(dmr_chan_str));
+      }
+      else
+      {
+        channel = dmr_resolve_event_channel(opts, state, slot, dmr_chan_str, sizeof(dmr_chan_str));
+      }
+    }
 
-    if (sys_id1)
-      sprintf (sysid_string, "DMR_%X_CC_%d", sys_id1, sys_id2);
-    else sprintf (sysid_string, "DMR_CC_%d", sys_id2);
+    sys_id1 = state->dmr_t3_syscode;
+    if (state->dmr_color_code <= 15)
+      sys_id2 = state->dmr_color_code;
+    else if (source_id != 0 &&
+             event_struct->Event_History_Items[0].source_id == source_id &&
+             event_struct->Event_History_Items[0].systype == state->lastsynctype &&
+             event_struct->Event_History_Items[0].subtype != 6 &&
+             event_struct->Event_History_Items[0].sys_id2 <= 15)
+      sys_id2 = event_struct->Event_History_Items[0].sys_id2;
+    else
+      sys_id2 = 16;
+
+    if (sys_id2 <= 15)
+    {
+      if (sys_id1)
+        sprintf (sysid_string, "DMR_%X_CC_%d", sys_id1, sys_id2);
+      else sprintf (sysid_string, "DMR_CC_%d", sys_id2);
+    }
+    else
+    {
+      if (sys_id1)
+        sprintf (sysid_string, "DMR_%X", sys_id1);
+      else sprintf (sysid_string, "DMR");
+    }
   }
 
   if (slot == 0) //BUGFIX: generic catch on FDMA systems so that we don't write duplicate data to slot 2 event history
@@ -361,6 +482,30 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
     {
       source_id = state->nxdn_last_rid;
       target_id = state->nxdn_last_tg;
+      if (source_id != 0 &&
+          event_struct->Event_History_Items[0].source_id == source_id &&
+          event_struct->Event_History_Items[0].target_id == target_id &&
+          event_struct->Event_History_Items[0].systype == state->lastsynctype &&
+          event_struct->Event_History_Items[0].subtype != 6 &&
+          event_struct->Event_History_Items[0].channel != 0)
+      {
+        channel = event_struct->Event_History_Items[0].channel;
+      }
+      else if (source_id != 0)
+      {
+        long int cur_f = trunk_get_current_freq(opts, state);
+        if (cur_f > 0)
+        {
+          for (int ch = 1; ch < 0x400; ch++)
+          {
+            if (state->trunk_chan_map[ch] != 0 && labs(state->trunk_chan_map[ch] - cur_f) <= 500L)
+            {
+              channel = (uint32_t)ch;
+              break;
+            }
+          }
+        }
+      }
       if (state->nxdn_cipher_type != 0)
         enc = 1;
       alg_id = state->nxdn_cipher_type;
@@ -442,6 +587,16 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
       sprintf (sysid_string, "M17_CAN_%d", sys_id1);
       sprintf (src_str, "%s", state->m17_src_csd);
       sprintf (tgt_str, "%s", state->m17_dst_csd);
+    }
+
+    if (state->lastsynctype == 41 || state->lastsynctype == 42) //TETRA
+    {
+      sys_id1 = state->tetra_mcc;
+      sys_id2 = state->tetra_mnc;
+      sys_id3 = state->tetra_colour_code;
+      enc = state->tetra_enc;
+      alg_id = state->tetra_enc_alg;
+      sprintf (sysid_string, "TETRA_%03u_%04u_CC_%02u", sys_id1, sys_id2, sys_id3);
     }
 
     if (state->lastsynctype == 6 || state->lastsynctype == 7 || state->lastsynctype == 18 || state->lastsynctype == 19) //DSTAR
@@ -577,7 +732,7 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
     }
   }
 
-  if (source_id != 0) //&& state->gi[slot] == 1
+  if (source_id != 0 && source_id != DMR_CC_GRANT_SRC) //&& state->gi[slot] == 1
   {
     for (int i = 0; i < state->group_tally; i++)
     {
@@ -714,13 +869,52 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
       sprintf (event_string, "%s %s %s AFS: %s (%04d); %s LCN: %02d; Site: %d; %s; ", datestr, timestr, sys_string, afs_str, afs, lid_str, channel, sys_id1, sup_str);
     }
   }
-  else if (state->lastsynctype == 10 || state->lastsynctype == 11 || state->lastsynctype == 12 || state->lastsynctype == 13 ||
-     state->lastsynctype == 32 || state->lastsynctype == 33 || state->lastsynctype == 34                                  ) //DMR
+  else if (dmr_is_live_synctype(state->lastsynctype)) //DMR
   {
-    if (sys_id1)
-      sprintf (event_string, "%s %s %s TGT: %08d; SRC: %08d; CC: %02d; SYS: %X; ", datestr, timestr, sys_string, target_id, source_id, sys_id2, sys_id1);
+    char chan_part[40];
+    if (dmr_chan_str[0] != '\0')
+      snprintf(chan_part, sizeof(chan_part), "%s; ", dmr_chan_str);
     else
-      sprintf (event_string, "%s %s %s TGT: %08d; SRC: %08d; CC: %02d; ", datestr, timestr, sys_string, target_id, source_id, sys_id2);
+      chan_part[0] = '\0';
+
+    const dsd_opts * dmr_fmt_opts = (strcmp(state->dmr_branding_sub, "Cap+ ") == 0 ||
+                                     strcmp(state->dmr_branding_sub, "XPT ") == 0 ||
+                                     state->dmr_rest_channel > 0) ? NULL : opts;
+    char tgt_s[16], src_s[16];
+    dmr_format_id(dmr_fmt_opts, target_id, tgt_s, sizeof(tgt_s), -8);
+    dmr_format_id(dmr_fmt_opts, source_id, src_s, sizeof(src_s), -8);
+
+    if (source_id == DMR_CC_GRANT_SRC)
+    {
+      if (sys_id2 <= 15)
+      {
+        if (sys_id1)
+          sprintf (event_string, "%s %s %s TGT: %s; %sCC: %02d; SYS: %X; ", datestr, timestr, sys_string, tgt_s, chan_part, sys_id2, sys_id1);
+        else
+          sprintf (event_string, "%s %s %s TGT: %s; %sCC: %02d; ", datestr, timestr, sys_string, tgt_s, chan_part, sys_id2);
+      }
+      else
+      {
+        if (sys_id1)
+          sprintf (event_string, "%s %s %s TGT: %s; %sSYS: %X; ", datestr, timestr, sys_string, tgt_s, chan_part, sys_id1);
+        else
+          sprintf (event_string, "%s %s %s TGT: %s; %s", datestr, timestr, sys_string, tgt_s, chan_part);
+      }
+    }
+    else if (sys_id2 <= 15)
+    {
+      if (sys_id1)
+        sprintf (event_string, "%s %s %s TGT: %s; SRC: %s; %sCC: %02d; SYS: %X; ", datestr, timestr, sys_string, tgt_s, src_s, chan_part, sys_id2, sys_id1);
+      else
+        sprintf (event_string, "%s %s %s TGT: %s; SRC: %s; %sCC: %02d; ", datestr, timestr, sys_string, tgt_s, src_s, chan_part, sys_id2);
+    }
+    else
+    {
+      if (sys_id1)
+        sprintf (event_string, "%s %s %s TGT: %s; SRC: %s; %sSYS: %X; ", datestr, timestr, sys_string, tgt_s, src_s, chan_part, sys_id1);
+      else
+        sprintf (event_string, "%s %s %s TGT: %s; SRC: %s; %s", datestr, timestr, sys_string, tgt_s, src_s, chan_part);
+    }
     if (enc)
       strcat(event_string, "ENC; ");
     if (alg_id != 0)
@@ -752,10 +946,14 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
         strcat (event_string, "TXI; ");
       else if (svc_opts & 0x10)
         strcat (event_string, "TXI; "); //this is the svc opt bit that tells you when the next VC6 will be pre-empted, but not helpful here
-
-      if (svc_opts & 0x03)
-        strcat (event_string, "PRIORITY; "); //need to break this apart into each one, but need to double check the decoded value is accurate
     }
+
+    if ((svc_opts & 0x03) == 0x01)
+      strcat (event_string, "Priority 1; ");
+    else if ((svc_opts & 0x03) == 0x02)
+      strcat (event_string, "Priority 2; ");
+    else if ((svc_opts & 0x03) == 0x03)
+      strcat (event_string, "Priority 3; ");
     
   }
   else if (state->lastsynctype == 0 || state->lastsynctype == 1 || state->lastsynctype == 35 || state->lastsynctype == 36)
@@ -780,10 +978,16 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
 
   else if (state->lastsynctype == 28 || state->lastsynctype == 29)
   {
-    if (sys_id1)
-      sprintf (event_string, "%s %s %s TGT: %08d; SRC: %08d; RAN: %02d; SYS: %d.%d; ", datestr, timestr, sys_string, target_id, source_id, sys_id3, sys_id2, sys_id1);
+    char nxdn_chan_part[24];
+    if (channel > 0)
+      snprintf(nxdn_chan_part, sizeof(nxdn_chan_part), "CH: %u; ", channel);
     else
-      sprintf (event_string, "%s %s %s TGT: %08d; SRC: %08d; RAN: %02d; ", datestr, timestr, sys_string, target_id, source_id, sys_id3);
+      nxdn_chan_part[0] = '\0';
+
+    if (sys_id1)
+      sprintf (event_string, "%s %s %s TGT: %08d; SRC: %08d; %sRAN: %02d; SYS: %d.%d; ", datestr, timestr, sys_string, target_id, source_id, nxdn_chan_part, sys_id3, sys_id2, sys_id1);
+    else
+      sprintf (event_string, "%s %s %s TGT: %08d; SRC: %08d; %sRAN: %02d; ", datestr, timestr, sys_string, target_id, source_id, nxdn_chan_part, sys_id3);
     if (enc)
       strcat(event_string, "ENC; ");
     if (alg_id != 0)
@@ -811,7 +1015,7 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
     strcat (event_string, private);
   }
 
-  sprintf (event_struct->Event_History_Items[0].event_string, "%s", event_string);
+  if (source_id != 0) sprintf (event_struct->Event_History_Items[0].event_string, "%s", event_string);
 
   if (timestr != NULL)
   {
@@ -827,7 +1031,15 @@ void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot)
 
 void watchdog_event_datacall (dsd_opts * opts, dsd_state * state, uint32_t src, uint32_t dst, char * data_string, uint8_t slot)
 {
-  UNUSED(opts);
+  if (dmr_lcn_finder_blocks_trunking(opts))
+    return;
+
+  uint32_t dchan = 0;
+  char dchan_str[32];
+  dchan_str[0] = '\0';
+  if (dmr_is_live_synctype(state->lastsynctype) && src != 0xFFFFFF)
+    dchan = dmr_resolve_event_channel(opts, state, slot, dchan_str, sizeof(dchan_str));
+
   state->event_history_s[slot].Event_History_Items[0].write = 0;
   if (state->event_history_s[slot].Event_History_Items[0].color_pair == 4) //if not set previously by specific decoder //don't touch this one
     state->event_history_s[slot].Event_History_Items[0].color_pair = 4; //default data color //you can change this one
@@ -841,7 +1053,7 @@ void watchdog_event_datacall (dsd_opts * opts, dsd_state * state, uint32_t src, 
   state->event_history_s[slot].Event_History_Items[0].svc = 0;
   state->event_history_s[slot].Event_History_Items[0].source_id = src;
   state->event_history_s[slot].Event_History_Items[0].target_id = dst;
-  state->event_history_s[slot].Event_History_Items[0].channel = 0;
+  state->event_history_s[slot].Event_History_Items[0].channel = dchan;
   state->event_history_s[slot].Event_History_Items[0].event_time = time(NULL);
 
   //date and time strings //getTimeN(time(NULL)); //getDateN(time(NULL));
@@ -849,7 +1061,10 @@ void watchdog_event_datacall (dsd_opts * opts, dsd_state * state, uint32_t src, 
   char * datestr = getDateN(time(NULL));
 
   char event_string[2000]; memset (event_string, 0, sizeof(event_string));
-  sprintf (event_string, "%s %s ", datestr, timestr);
+  if (dchan_str[0] != '\0')
+    sprintf (event_string, "%s %s %s; ", datestr, timestr, dchan_str);
+  else
+    sprintf (event_string, "%s %s ", datestr, timestr);
   strcat (event_string, data_string); //may need to check for potential overflow of this
   sprintf (state->event_history_s[slot].Event_History_Items[0].event_string, "%s", event_string); //could change this to a strncpy to prevent potential overflow
 
@@ -867,4 +1082,110 @@ void watchdog_event_datacall (dsd_opts * opts, dsd_state * state, uint32_t src, 
   //call alert on data calls
   if (opts->call_alert)
     beeper (opts, state, slot, 80, 20, 3);
+}
+
+static void
+dmr_eh_replace_id_token (char * str, size_t str_sz, const char * label, const char * new_val)
+{
+  if (str == NULL || label == NULL || new_val == NULL || str_sz == 0)
+    return;
+  size_t label_len = strlen (label);
+  size_t new_len = strlen (new_val);
+  const char * search = str;
+  const char * pos = NULL;
+  while ((pos = strstr (search, label)) != NULL)
+  {
+    if (pos == str || pos[-1] == ' ')
+      break;
+    search = pos + 1;
+  }
+  if (pos == NULL)
+    return;
+
+  const char * val = pos + label_len;
+  const char * end = val;
+  int dashes = 0;
+  while (*end != '\0' && *end != ';' && *end != ' ')
+  {
+    if (*end >= '0' && *end <= '9')
+      ;
+    else if (*end == '-' && dashes == 0)
+      dashes++;
+    else
+      return;
+    end++;
+  }
+  if (end == val)
+    return;
+
+  size_t prefix_len = (size_t)(val - str);
+  size_t suffix_len = strlen (end);
+  char tmp[2000];
+  if (prefix_len + new_len + suffix_len >= sizeof(tmp) ||
+      prefix_len + new_len + suffix_len >= str_sz)
+    return;
+
+  memcpy (tmp, str, prefix_len);
+  memcpy (tmp + prefix_len, new_val, new_len);
+  memcpy (tmp + prefix_len + new_len, end, suffix_len + 1);
+  memcpy (str, tmp, prefix_len + new_len + suffix_len + 1);
+}
+
+void
+dmr_event_history_refresh (const dsd_opts * opts, dsd_state * state)
+{
+  if (state == NULL)
+    return;
+  int cur_is_cap_xpt = (strcmp (state->dmr_branding_sub, "Cap+ ") == 0 ||
+                        strcmp (state->dmr_branding_sub, "XPT ") == 0 ||
+                        state->dmr_rest_channel > 0);
+  for (int slot = 0; slot < 2; slot++)
+  {
+    for (int i = 0; i < 255; i++)
+    {
+      Event_History * ev = &state->event_history_s[slot].Event_History_Items[i];
+      if (strncmp (ev->event_string, "BUMBLEBEETUNA", 13) == 0)
+        continue;
+      if (!dmr_is_live_synctype (ev->systype))
+        continue;
+      if (ev->source_id == 0xFFFFFF || strstr (ev->event_string, "MNIS ") != NULL)
+        continue;
+      if (strstr (ev->event_string, "LSN: ") != NULL)
+        continue;
+      if (cur_is_cap_xpt && strstr (ev->event_string, "SYS: ") == NULL &&
+          strstr (ev->event_string, "LPCN: ") == NULL)
+        continue;
+
+      int width = (ev->subtype == 6) ? 0 : -8;
+      int has_gps = (strncmp (ev->gps_s, "BUMBLEBEETUNA", 13) != 0 &&
+                     strstr (ev->gps_s, "MNIS ") == NULL);
+
+      if (ev->target_id > 0 && ev->target_id <= 0xFFFFFU)
+      {
+        char tgt_s[16], tgt0_s[16];
+        dmr_format_id (opts, ev->target_id, tgt_s, sizeof(tgt_s), width);
+        dmr_eh_replace_id_token (ev->event_string, sizeof(ev->event_string), "TGT: ", tgt_s);
+
+        dmr_format_id (opts, ev->target_id, tgt0_s, sizeof(tgt0_s), 0);
+        if (strncmp (ev->internal_str, "BUMBLEBEETUNA", 13) != 0)
+          dmr_eh_replace_id_token (ev->internal_str, sizeof(ev->internal_str), "Target: ", tgt0_s);
+        if (has_gps)
+          dmr_eh_replace_id_token (ev->gps_s, sizeof(ev->gps_s), "TGT: ", tgt0_s);
+      }
+
+      if (ev->source_id > 0 && ev->source_id <= 0xFFFFFU)
+      {
+        char src_s[16], src0_s[16];
+        dmr_format_id (opts, ev->source_id, src_s, sizeof(src_s), width);
+        dmr_eh_replace_id_token (ev->event_string, sizeof(ev->event_string), "SRC: ", src_s);
+
+        if (has_gps)
+        {
+          dmr_format_id (opts, ev->source_id, src0_s, sizeof(src0_s), 0);
+          dmr_eh_replace_id_token (ev->gps_s, sizeof(ev->gps_s), "SRC: ", src0_s);
+          dmr_eh_replace_id_token (ev->gps_s, sizeof(ev->gps_s), "Source: ", src0_s);
+        }
+      }
+    }
+  }
 }
