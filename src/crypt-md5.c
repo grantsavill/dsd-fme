@@ -452,9 +452,20 @@ void ras_effective_key_creation(dsd_state * state, char * input)
   fprintf (stderr, "RAS Effective Key Value: %014llX;", effective_key);
 
   state->ras_effective_key = effective_key;
+  state->ras_key_is_auto = 0;
 
   fprintf (stderr, "\n");
 
+}
+
+void ras_clear_auto_key(dsd_state * state)
+{
+  if (state != NULL && state->ras_key_is_auto)
+  {
+    state->ras_effective_key = 0;
+    state->ras_key_is_auto = 0;
+    memset(state->ras_permutation_order, 0, sizeof(state->ras_permutation_order));
+  }
 }
 
 void capmax_ras_check(dsd_state * state, uint8_t * input)
@@ -503,12 +514,14 @@ void capmax_ras_check(dsd_state * state, uint8_t * input)
   //success, return
   if (ras_mac_clc == ras_mac_ext)
   {
+    state->ras_key_is_auto = 1;
     fprintf (stderr, " RAS Key Set; ");
     return;
   }
 
   //failure, reset
   state->ras_effective_key = 0;
+  state->ras_key_is_auto = 0;
   memset(state->ras_permutation_order, 0, sizeof(state->ras_permutation_order));
 
 }
