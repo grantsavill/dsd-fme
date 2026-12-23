@@ -9,9 +9,14 @@
  *-----------------------------------------------------------------------------*/
 
 #include "dsd.h"
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
 
 //UDP Specific
@@ -56,6 +61,7 @@ int Connect (char *hostname, int portno)
     server = gethostbyname(hostname);
     if (server == NULL) {
         fprintf(stderr,"ERROR, no such host as %s\n", hostname);
+        close(sockfd);
         //exit(0);
         return (0); //return 0, check on other end and configure pulse input
     }
@@ -71,8 +77,12 @@ int Connect (char *hostname, int portno)
     if (connect(sockfd, (const struct sockaddr *) &serveraddr, sizeof(serveraddr)) < 0)
     {
         fprintf(stderr,"ERROR opening socket\n");
+        close(sockfd);
         return (0);
     }
+
+    int nodelay = 1;
+    setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (const void *)&nodelay, sizeof(nodelay));
 
     return sockfd;
 }
@@ -126,7 +136,7 @@ long int GetCurrentFreq(int sockfd)
     return freq;
 }
 
-bool SetFreq(int sockfd, long int freq)
+bool SetFreqNoFilter(int sockfd, long int freq)
 {
     char buf[BUFSIZE];
 
@@ -138,6 +148,13 @@ bool SetFreq(int sockfd, long int freq)
         return false;
 
     return true;
+}
+
+bool SetFreq(int sockfd, long int freq)
+{
+    bool ok = SetFreqNoFilter(sockfd, freq);
+    trunk_update_filter_for_freq(freq);
+    return ok;
 }
 
 bool SetModulation(int sockfd, int bandwidth)
@@ -420,13 +437,175 @@ int udp_socket_connectA(dsd_opts * opts, dsd_state * state)
     return 0;
 }
 
+static void rigctl_mirror_disconnect(dsd_opts * opts)
+{
+    if (opts == NULL)
+        return;
+    fprintf(stderr, "\nRIGCTL Mirror disconnected (%s:%d)\n", opts->rigctlhostname, opts->rigctlportno);
+    if (opts->rigctl_sockfd > 0)
+        close(opts->rigctl_sockfd);
+    opts->rigctl_sockfd = 0;
+    opts->rigctl_mirror = 0;
+    opts->rigctl_mirror_last_freq = 0;
+    opts->rigctl_mirror_timeouts = 0;
+    opts->rigctl_mirror_no_reply = 0;
+}
+
+void rigctl_mirror_init(dsd_opts * opts)
+{
+    if (opts == NULL || opts->rigctl_sockfd <= 0)
+        return;
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 500000;
+    setsockopt(opts->rigctl_sockfd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
+    setsockopt(opts->rigctl_sockfd, SOL_SOCKET, SO_SNDTIMEO, (const void *)&tv, sizeof(tv));
+#ifndef MSG_NOSIGNAL
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    opts->rigctl_mirror = 1;
+    opts->rigctl_mirror_last_freq = 0;
+    opts->rigctl_mirror_timeouts = 0;
+    opts->rigctl_mirror_no_reply = 0;
+    opts->use_rigctl = 0;
+}
+
+static int rigctl_mirror_drain(dsd_opts * opts)
+{
+    for (int i = 0; i < 16; i++)
+    {
+        struct pollfd pfd;
+        pfd.fd = opts->rigctl_sockfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 0);
+        if (pr <= 0)
+            break;
+        if (pfd.revents & (POLLERR | POLLNVAL))
+        {
+            rigctl_mirror_disconnect(opts);
+            return -1;
+        }
+        char drain[256];
+        ssize_t n = recv(opts->rigctl_sockfd, drain, sizeof(drain), 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (n <= 0)
+        {
+            rigctl_mirror_disconnect(opts);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void rigctl_mirror_to_primary(dsd_opts * opts)
+{
+    if (opts == NULL || opts->rigctl_mirror != 1 || opts->rigctl_sockfd <= 0)
+        return;
+
+    if (rigctl_mirror_drain(opts) < 0)
+        return;
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    setsockopt(opts->rigctl_sockfd, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
+    setsockopt(opts->rigctl_sockfd, SOL_SOCKET, SO_SNDTIMEO, (const void *)&tv, sizeof(tv));
+
+    opts->rigctl_mirror = 0;
+    opts->rigctl_mirror_last_freq = 0;
+    opts->rigctl_mirror_timeouts = 0;
+    opts->rigctl_mirror_no_reply = 0;
+    opts->use_rigctl = 1;
+}
+
+void rigctl_mirror_tune(dsd_opts * opts, long int frequency)
+{
+    if (opts == NULL || opts->rigctl_mirror != 1 || opts->rigctl_sockfd <= 0 || frequency <= 0)
+        return;
+
+    if (frequency == opts->rigctl_mirror_last_freq)
+        return;
+
+    // Drain any stale unread bytes (or detect idle peer EOF) before sending
+    if (rigctl_mirror_drain(opts) < 0)
+        return;
+
+    char cmd[64];
+    int len = snprintf(cmd, sizeof(cmd), "F %ld\n", frequency);
+    if (len <= 0 || len >= (int)sizeof(cmd))
+        return;
+
+#ifdef MSG_NOSIGNAL
+    int send_flags = MSG_NOSIGNAL;
+#else
+    int send_flags = 0;
+#endif
+
+    int sent = 0;
+    while (sent < len)
+    {
+        ssize_t n = send(opts->rigctl_sockfd, cmd + sent, (size_t)(len - sent), send_flags);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+        {
+            rigctl_mirror_disconnect(opts);
+            return;
+        }
+        sent += (int)n;
+    }
+
+    if (!opts->rigctl_mirror_no_reply)
+    {
+        char buf[256];
+        size_t total = 0;
+        while (total < sizeof(buf) - 1)
+        {
+            ssize_t n = recv(opts->rigctl_sockfd, buf + total, sizeof(buf) - 1 - total, 0);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            {
+                opts->rigctl_mirror_timeouts++;
+                if (opts->rigctl_mirror_timeouts >= 3)
+                {
+                    opts->rigctl_mirror_no_reply = 1;
+                    fprintf(stderr, "\nRIGCTL Mirror (%s:%d): no response to F commands - switching to write-only mode\n",
+                            opts->rigctlhostname, opts->rigctlportno);
+                }
+                break;
+            }
+            if (n <= 0)
+            {
+                rigctl_mirror_disconnect(opts);
+                return;
+            }
+            total += (size_t)n;
+            buf[total] = '\0';
+            if (strchr(buf, '\n') != NULL)
+            {
+                opts->rigctl_mirror_timeouts = 0;
+                break;
+            }
+        }
+    }
+
+    opts->rigctl_mirror_last_freq = frequency;
+}
+
 void return_to_cc (dsd_opts * opts, dsd_state * state)
 {
     //extra safeguards due to sync issues with NXDN
     memset (state->nxdn_sacch_frame_segment, 1, sizeof(state->nxdn_sacch_frame_segment));
     memset (state->nxdn_sacch_frame_segcrc, 1, sizeof(state->nxdn_sacch_frame_segcrc));
 
-    memset (state->active_channel, 0, sizeof(state->active_channel));
+    dmr_active_channel_clear (state);
 
     //reset dmr blocks
     dmr_reset_blocks (opts, state);
@@ -436,8 +615,18 @@ void return_to_cc (dsd_opts * opts, dsd_state * state)
     state->lasttgR = 0;
     state->lastsrc = 0;
     state->lastsrcR = 0;
+    state->dmr_bcast_tg[0] = state->dmr_bcast_tg[1] = 0;
+    state->dmr_hangtime[0] = state->dmr_hangtime[1] = 0;
+    state->dmr_so = 0;
+    state->dmr_soR = 0;
+    state->dmr_fid = 0;
+    state->dmr_fidR = 0;
+    ambe_hw_reset_call(0);
+    ambe_hw_reset_call(1);
     state->gi[0] = -1;
     state->gi[1] = -1;
+    sprintf (state->call_string[0], "%s", "                     "); //21 spaces
+    sprintf (state->call_string[1], "%s", "                     "); //21 spaces
     state->payload_algid = 0;
     state->payload_algidR = 0;
     state->payload_keyid = 0;

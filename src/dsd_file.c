@@ -457,56 +457,314 @@ void openMbeOutFileR (dsd_opts * opts, dsd_state * state)
   }
 }
 
-//temp filename should not have the .wav extension, will be renamed with one after event is closed
+#define MEM_WAV_SLOTS     16
+#define MEM_WAV_INIT_CAP  4096
+#define MEM_WAV_MAX_BYTES (32LL * 1024LL * 1024LL)
+
+typedef struct {
+  uint8_t  * data;
+  sf_count_t len;
+  sf_count_t cap;
+  sf_count_t pos;
+} mem_wav_buf_t;
+
+typedef struct {
+  SNDFILE       * sf;
+  mem_wav_buf_t * mem;
+} mem_wav_entry_t;
+
+static mem_wav_entry_t s_mem_wavs[MEM_WAV_SLOTS];
+
+static void
+mem_wav_free (mem_wav_buf_t * mem)
+{
+  if (mem == NULL)
+    return;
+  if (mem->data != NULL)
+    free (mem->data);
+  free (mem);
+}
+
+static int
+mem_wav_has_free_slot (void)
+{
+  for (int i = 0; i < MEM_WAV_SLOTS; i++)
+  {
+    if (s_mem_wavs[i].sf == NULL)
+      return 1;
+  }
+  return 0;
+}
+
+static int
+mem_wav_register (SNDFILE * sf, mem_wav_buf_t * mem)
+{
+  if (sf == NULL || mem == NULL)
+    return 0;
+  for (int i = 0; i < MEM_WAV_SLOTS; i++)
+  {
+    if (s_mem_wavs[i].sf == NULL)
+    {
+      s_mem_wavs[i].sf = sf;
+      s_mem_wavs[i].mem = mem;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static mem_wav_buf_t *
+mem_wav_take (SNDFILE * sf)
+{
+  if (sf == NULL)
+    return NULL;
+  for (int i = 0; i < MEM_WAV_SLOTS; i++)
+  {
+    if (s_mem_wavs[i].sf == sf)
+    {
+      mem_wav_buf_t * mem = s_mem_wavs[i].mem;
+      s_mem_wavs[i].sf = NULL;
+      s_mem_wavs[i].mem = NULL;
+      return mem;
+    }
+  }
+  return NULL;
+}
+
+static sf_count_t
+mem_wav_get_filelen (void * user_data)
+{
+  const mem_wav_buf_t * m = (const mem_wav_buf_t *)user_data;
+  return (m != NULL) ? m->len : 0;
+}
+
+static sf_count_t
+mem_wav_seek (sf_count_t offset, int whence, void * user_data)
+{
+  mem_wav_buf_t * m = (mem_wav_buf_t *)user_data;
+  if (m == NULL)
+    return -1;
+  sf_count_t next = m->pos;
+  if (whence == SEEK_SET)
+    next = offset;
+  else if (whence == SEEK_CUR)
+    next = m->pos + offset;
+  else if (whence == SEEK_END)
+    next = m->len + offset;
+  else
+    return -1;
+  if (next < 0 || next > MEM_WAV_MAX_BYTES)
+    return -1;
+  m->pos = next;
+  return m->pos;
+}
+
+static sf_count_t
+mem_wav_read (void * ptr, sf_count_t count, void * user_data)
+{
+  mem_wav_buf_t * m = (mem_wav_buf_t *)user_data;
+  if (m == NULL || ptr == NULL || count <= 0 || m->data == NULL || m->pos >= m->len)
+    return 0;
+  sf_count_t avail = m->len - m->pos;
+  sf_count_t n = (count < avail) ? count : avail;
+  memcpy (ptr, m->data + m->pos, (size_t)n);
+  m->pos += n;
+  return n;
+}
+
+static sf_count_t
+mem_wav_write (const void * ptr, sf_count_t count, void * user_data)
+{
+  mem_wav_buf_t * m = (mem_wav_buf_t *)user_data;
+  if (m == NULL || ptr == NULL || count <= 0)
+    return 0;
+  if (m->pos < 0 || m->pos >= MEM_WAV_MAX_BYTES)
+    return 0;
+  sf_count_t write_len = count;
+  if (write_len > MEM_WAV_MAX_BYTES - m->pos)
+    write_len = MEM_WAV_MAX_BYTES - m->pos;
+  sf_count_t need = m->pos + write_len;
+  if (need > m->cap)
+  {
+    sf_count_t new_cap = (m->cap > 0) ? m->cap : MEM_WAV_INIT_CAP;
+    while (new_cap < need)
+    {
+      if (new_cap >= MEM_WAV_MAX_BYTES / 2)
+      {
+        new_cap = MEM_WAV_MAX_BYTES;
+        break;
+      }
+      new_cap *= 2;
+    }
+    uint8_t * new_data = (uint8_t *)realloc (m->data, (size_t)new_cap);
+    if (new_data == NULL)
+      return 0;
+    m->data = new_data;
+    m->cap = new_cap;
+  }
+  if (m->pos > m->len)
+    memset (m->data + m->len, 0, (size_t)(m->pos - m->len));
+  memcpy (m->data + m->pos, ptr, (size_t)write_len);
+  m->pos += write_len;
+  if (m->pos > m->len)
+    m->len = m->pos;
+  return write_len;
+}
+
+static sf_count_t
+mem_wav_tell (void * user_data)
+{
+  const mem_wav_buf_t * m = (const mem_wav_buf_t *)user_data;
+  return (m != NULL) ? m->pos : 0;
+}
+
+static SF_VIRTUAL_IO k_mem_wav_vio = {
+  mem_wav_get_filelen,
+  mem_wav_seek,
+  mem_wav_read,
+  mem_wav_write,
+  mem_wav_tell
+};
+
+// Opens an in-memory per-call WAV stream (zero TEMP_* files created on disk)
 SNDFILE * open_wav_file (char * dir, char * temp_filename, uint16_t sample_rate, uint8_t ext)
 {
-  uint16_t random_number = rand();
-  char * datestr = getDate();
-  char * timestr = getTime();
+  UNUSED(dir);
+  UNUSED(ext);
 
-  if (ext == 0)
-    sprintf (temp_filename, "%s/TEMP_%s_%s_%04X", dir, datestr, timestr, random_number);
-  else sprintf (temp_filename, "%s/TEMP_%s_%s_%04X.wav", dir, datestr, timestr, random_number);
-
-  if (timestr != NULL)
+  if (!mem_wav_has_free_slot())
   {
-    free (timestr);
-    timestr = NULL;
-  }
-  if (datestr != NULL)
-  {
-    free (datestr);
-    datestr = NULL;
+    fprintf (stderr, "Error - no free in-memory wav slot\n");
+    if (temp_filename != NULL)
+      temp_filename[0] = '\0';
+    return NULL;
   }
 
-  SNDFILE * wav;
+  mem_wav_buf_t * mem = (mem_wav_buf_t *)calloc (1, sizeof (*mem));
+  if (mem == NULL)
+  {
+    if (temp_filename != NULL)
+      temp_filename[0] = '\0';
+    return NULL;
+  }
+
   SF_INFO info;
+  memset (&info, 0, sizeof (info));
   info.samplerate = sample_rate;
   info.channels = 1;
   info.format = SF_FORMAT_WAV | SF_FORMAT_PCM_16 | SF_ENDIAN_LITTLE;
-  wav = sf_open (temp_filename, SFM_RDWR, &info); //RDWR will append to file instead of overwrite file
 
-  if (wav == NULL)
+  SNDFILE * wav = sf_open_virtual (&k_mem_wav_vio, SFM_WRITE, &info, mem);
+  if (wav == NULL || !mem_wav_register (wav, mem))
   {
-    fprintf (stderr,"Error - could not open wav output file %s\n", temp_filename);
+    if (wav != NULL)
+      sf_close (wav);
+    mem_wav_free (mem);
+    fprintf (stderr, "Error - could not open in-memory wav output stream\n");
+    if (temp_filename != NULL)
+      temp_filename[0] = '\0';
     return NULL;
   }
+
+  if (temp_filename != NULL)
+    snprintf (temp_filename, 16, "MEM_WAV");
 
   return wav;
 }
 
 SNDFILE * close_wav_file(SNDFILE * wav_file)
 {
-  sf_close(wav_file);
-  wav_file = NULL;
-  return wav_file;
+  if (wav_file == NULL)
+    return NULL;
+  mem_wav_buf_t * mem = mem_wav_take (wav_file);
+  sf_close (wav_file);
+  if (mem != NULL)
+    mem_wav_free (mem);
+  return NULL;
+}
+
+static void wav_sanitize_alias(const char *src, char *dst, size_t dst_sz)
+{
+  if (dst == NULL || dst_sz == 0)
+    return;
+  dst[0] = '\0';
+  if (src == NULL || src[0] == '\0' || strncmp(src, "BUMBLEBEETUNA", 13) == 0)
+    return;
+  size_t w = 0;
+  int has_alnum = 0;
+  for (size_t i = 0; src[i] != '\0' && w + 1 < dst_sz; i++)
+  {
+    unsigned char ch = (unsigned char)src[i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= '0' && ch <= '9'))
+    {
+      dst[w++] = (char)ch;
+      has_alnum = 1;
+    }
+    else if (ch == '-' && w > 0)
+    {
+      dst[w++] = '-';
+    }
+    else if (w > 0 && dst[w - 1] != '_')
+    {
+      dst[w++] = '_';
+    }
+  }
+  while (w > 0 && (dst[w - 1] == '_' || dst[w - 1] == '-'))
+    w--;
+  if (!has_alnum)
+    w = 0;
+  dst[w] = '\0';
 }
 
 SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename, char * dir, char * custom_tag, Event_History_I * event_struct)
 {
-  sf_close(wav_file);
+  if (wav_file == NULL)
+    return NULL;
+
+  mem_wav_buf_t * mem = mem_wav_take (wav_file);
+  sf_close (wav_file);
+
+  if (mem != NULL)
+  {
+    if (mem->data == NULL || mem->len < 6000 || event_struct == NULL)
+    {
+      mem_wav_free (mem);
+      if (wav_out_filename != NULL)
+        wav_out_filename[0] = '\0';
+      return NULL;
+    }
+    if (dir != NULL && dir[0] != '\0')
+    {
+      struct stat st_d;
+      if (stat (dir, &st_d) == -1)
+        mkdir (dir, 0700);
+    }
+  }
+  else
+  {
+    if (wav_out_filename == NULL || wav_out_filename[0] == '\0')
+      return NULL;
+
+    struct stat st;
+    if (stat(wav_out_filename, &st) == 0 && st.st_size < 6000)
+    {
+      remove(wav_out_filename);
+      wav_out_filename[0] = '\0';
+      return NULL;
+    }
+
+    if (event_struct == NULL)
+    {
+      remove(wav_out_filename);
+      wav_out_filename[0] = '\0';
+      return NULL;
+    }
+  }
 
   time_t event_time = event_struct->Event_History_Items[0].event_time;
+  if (event_time == 0)
+    event_time = time(NULL);
   char * datestr = getDateF(event_time);
   char * timestr = getTimeF(event_time);
   uint16_t random_number = rand();
@@ -518,15 +776,26 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
   char sys_str[200]; memset (sys_str, 0, sizeof(sys_str));
   char src_str[200]; memset (src_str, 0, sizeof(src_str));
   char tgt_str[200]; memset (tgt_str, 0, sizeof(tgt_str));
-  char gi_str[10];   memset (gi_str, 0, sizeof(gi_str));
+  char gi_str[12];   memset (gi_str, 0, sizeof(gi_str));
 
   sprintf (sys_str, "%s", event_struct->Event_History_Items[0].sysid_string);
   sprintf (src_str, "%s", event_struct->Event_History_Items[0].src_str);
   sprintf (tgt_str, "%s", event_struct->Event_History_Items[0].tgt_str);
 
   sprintf (gi_str, "%s", "");
-  if (gi == 0) sprintf (gi_str, "%s", "GROUP");
-  else if (gi == 1) sprintf (gi_str, "%s", "PRIVATE");
+  if (gi == 0) sprintf (gi_str, "%s", "_GROUP");
+  else if (gi == 1) sprintf (gi_str, "%s", "_PRIVATE");
+
+  char tgt_alias[48];
+  char src_alias[48];
+  wav_sanitize_alias(event_struct->Event_History_Items[0].t_name, tgt_alias, sizeof(tgt_alias));
+  wav_sanitize_alias(event_struct->Event_History_Items[0].s_name, src_alias, sizeof(src_alias));
+  char tgt_alias_sfx[52] = "";
+  char src_alias_sfx[52] = "";
+  if (tgt_alias[0] != '\0')
+    snprintf(tgt_alias_sfx, sizeof(tgt_alias_sfx), "_%s", tgt_alias);
+  if (src_alias[0] != '\0')
+    snprintf(src_alias_sfx, sizeof(src_alias_sfx), "_%s", src_alias);
 
   uint8_t is_string = 0;
   char emp_str[200]; memset (emp_str, 0, sizeof(emp_str));
@@ -542,6 +811,7 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
   char custom_string_temp[100];
   memset(custom_string_temp, 0, sizeof(custom_string_temp));
   memcpy(custom_string_temp, custom_tag, sizeof(custom_string_temp));
+  custom_string_temp[sizeof(custom_string_temp) - 1] = '\0';
   char * token = strtok(custom_string_temp, ":");
   char tag[3][25];
   memset(tag, 0, sizeof(tag));
@@ -573,11 +843,39 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
     else break;
   }
 
-  //check for String based TGT and SRC values (M17, YSF, DSTAR)
-  if (is_string == 1)
-    sprintf (new_filename, "%s/%s_%s_%05d_%s_%s%s%s%s_TGT_%s_SRC_%s.wav", dir, datestr, timestr, random_number, sys_str, gi_str, tag[0], tag[1], tag[2], tgt_str, src_str);
-  else //is a numerical value
-    sprintf (new_filename, "%s/%s_%s_%05d_%s_%s%s%s%s_TGT_%d_SRC_%d.wav", dir, datestr, timestr, random_number, sys_str, gi_str, tag[0], tag[1], tag[2], target_id, source_id);
+  for (int attempt = 0; attempt < 16; attempt++)
+  {
+    uint16_t suffix = (uint16_t)(random_number + attempt);
+    //check for String based TGT and SRC values (M17, YSF, DSTAR)
+    if (is_string == 1)
+      snprintf (new_filename, sizeof(new_filename), "%s/%s_%s_%05d_%s%s%s%s%s_TGT_%s%s_SRC_%s%s.wav", dir, datestr, timestr, suffix, sys_str, gi_str, tag[0], tag[1], tag[2], tgt_str, tgt_alias_sfx, src_str, src_alias_sfx);
+    else //is a numerical value
+      snprintf (new_filename, sizeof(new_filename), "%s/%s_%s_%05d_%s%s%s%s%s_TGT_%d%s_SRC_%d%s.wav", dir, datestr, timestr, suffix, sys_str, gi_str, tag[0], tag[1], tag[2], target_id, tgt_alias_sfx, source_id, src_alias_sfx);
+
+    struct stat dst_st;
+    if (stat(new_filename, &dst_st) == 0)
+      continue;
+    if (mem != NULL)
+    {
+      FILE * fp = fopen (new_filename, "wb");
+      if (fp != NULL)
+      {
+        size_t written = fwrite (mem->data, 1, (size_t)mem->len, fp);
+        int close_rc = fclose (fp);
+        if (written == (size_t)mem->len && close_rc == 0)
+          break;
+        remove (new_filename);
+      }
+      break;
+    }
+    else if (rename(wav_out_filename, new_filename) == 0)
+    {
+      break;
+    }
+  }
+
+  if (mem != NULL)
+    mem_wav_free (mem);
 
   if (timestr != NULL)
   {
@@ -590,40 +888,316 @@ SNDFILE * close_and_rename_wav_file(SNDFILE * wav_file, char * wav_out_filename,
     datestr = NULL;
   }
 
-  rename (wav_out_filename, new_filename);
+  if (wav_out_filename != NULL)
+    wav_out_filename[0] = '\0';
 
-  //WIP: Open File, seek, and if 44 bytes, delete it (empty wav file)
-  //TODO: May need to move the deletion ahead of renaming, and do a NULL check,
-  //some software may attempt to injest an empty .wav file first, but this should
-  //occur so quickly, the watchdog on rdio or similar shouldn't even realize it
-  //may also consider checking for a larger size, something that's more than a blip
-  //sometimes if encrypted and no key provided, if signal is marginal, short garbled audio
-  //could be written to a wav file, so may look into a value >= xx kb in size minimum
-  FILE *file = fopen(new_filename, "r");
-  if (file != NULL)
-  {
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET); // Rewind to beginning
-    fclose(file);
-
-    //debug
-    // fprintf (stderr, " Closed Wav File %s; Size: %d; \n", new_filename, size);
-
-    if (size == 44)
-      remove (new_filename);
-  }
-
-  wav_file = NULL;
-  return wav_file;
+  return NULL;
 }
 
 SNDFILE * close_and_delete_wav_file(SNDFILE * wav_file, char * wav_out_filename)
 {
-  sf_close(wav_file);
-  wav_file = NULL;
-  remove (wav_out_filename);
-  return wav_file;
+  mem_wav_buf_t * mem = (wav_file != NULL) ? mem_wav_take (wav_file) : NULL;
+  if (wav_file != NULL)
+    sf_close (wav_file);
+  if (mem != NULL)
+    mem_wav_free (mem);
+  else if (wav_out_filename != NULL && wav_out_filename[0] != '\0')
+    remove (wav_out_filename);
+  if (wav_out_filename != NULL)
+    wav_out_filename[0] = '\0';
+  return NULL;
+}
+
+#define ANALOG_WAV_MIN_SAMPLES 14400
+
+static SNDFILE * s_awav_sf = NULL;
+static short     s_awav_prebuf[ANALOG_WAV_MIN_SAMPLES];
+static int       s_awav_pre_len = 0;
+static char      s_awav_path[1024] = "";
+static char      s_awav_base[256] = "";
+static char      s_awav_dir[512] = "";
+static char      s_awav_label[48] = "";
+static long int  s_awav_freq = 0;
+static time_t    s_awav_start_time = 0;
+static uint64_t  s_awav_samples = 0;
+static int       s_awav_closed_chunks = 0;
+static int       s_awav_tone_type = 0;
+static float     s_awav_ctcss_hz = 0.0f;
+static int       s_awav_dcs_code = 0;
+static int       s_awav_opened_tone_type = 0;
+static float     s_awav_opened_ctcss_hz = 0.0f;
+static int       s_awav_opened_dcs_code = 0;
+
+static int
+analog_wav_is_digits (const char * s)
+{
+  if (s == NULL || s[0] == '\0')
+    return 0;
+  for (const unsigned char * p = (const unsigned char *)s; *p != '\0'; p++)
+  {
+    if (*p < '0' || *p > '9')
+      return 0;
+  }
+  return 1;
+}
+
+static void
+analog_wav_reset_meta (void)
+{
+  s_awav_pre_len = 0;
+  s_awav_path[0] = '\0';
+  s_awav_base[0] = '\0';
+  s_awav_dir[0] = '\0';
+  s_awav_label[0] = '\0';
+  s_awav_freq = 0;
+  s_awav_start_time = 0;
+  s_awav_samples = 0;
+  s_awav_closed_chunks = 0;
+  s_awav_tone_type = 0;
+  s_awav_ctcss_hz = 0.0f;
+  s_awav_dcs_code = 0;
+  s_awav_opened_tone_type = 0;
+  s_awav_opened_ctcss_hz = 0.0f;
+  s_awav_opened_dcs_code = 0;
+}
+
+static void
+analog_wav_build_name (const char * dir, time_t t, long int freq, const char * label,
+                       int tone_type, float ctcss_hz, int dcs_code, int attempt,
+                       char * base_out, size_t base_sz, char * path_out, size_t path_sz)
+{
+  char * datestr = getDateF (t);
+  char * timestr = getTimeF (t);
+
+  char freq_part[32];
+  if (freq >= 1000000000L)
+    snprintf (freq_part, sizeof (freq_part), "%.5fMHz", (double)freq / 1000000.0);
+  else if (freq > 0)
+    snprintf (freq_part, sizeof (freq_part), "%.6fMHz", (double)freq / 1000000.0);
+  else
+    snprintf (freq_part, sizeof (freq_part), "AnalogFM");
+
+  char clean_lbl[48];
+  char lbl_sfx[52] = "";
+  wav_sanitize_alias (label, clean_lbl, sizeof (clean_lbl));
+  if (clean_lbl[0] != '\0')
+    snprintf (lbl_sfx, sizeof (lbl_sfx), "_%s", clean_lbl);
+
+  char tone_sfx[24] = "";
+  if (tone_type == 1 && ctcss_hz > 0.0f)
+    snprintf (tone_sfx, sizeof (tone_sfx), "_%.1fHz", ctcss_hz);
+  else if (tone_type == 2)
+    snprintf (tone_sfx, sizeof (tone_sfx), "_D%03oN", dcs_code);
+  else if (tone_type == 3)
+    snprintf (tone_sfx, sizeof (tone_sfx), "_D%03oI", dcs_code);
+
+  if (attempt == 0)
+    snprintf (base_out, base_sz, "%s_%s_%s%s%s.wav",
+              (datestr != NULL) ? datestr : "00000000",
+              (timestr != NULL) ? timestr : "000000",
+              freq_part, lbl_sfx, tone_sfx);
+  else
+    snprintf (base_out, base_sz, "%s_%s_%s%s%s_%d.wav",
+              (datestr != NULL) ? datestr : "00000000",
+              (timestr != NULL) ? timestr : "000000",
+              freq_part, lbl_sfx, tone_sfx, attempt + 1);
+
+  snprintf (path_out, path_sz, "%s/%s", (dir != NULL && dir[0] != '\0') ? dir : "./WAV", base_out);
+
+  if (timestr != NULL)
+    free (timestr);
+  if (datestr != NULL)
+    free (datestr);
+}
+
+void
+analog_wav_close (dsd_opts * opts, dsd_state * state)
+{
+  UNUSED(state);
+  if (s_awav_sf == NULL)
+  {
+    // Discard any < 300 ms RAM-buffered pop with zero disk I/O
+    analog_wav_reset_meta();
+    return;
+  }
+
+  sf_close (s_awav_sf);
+  s_awav_sf = NULL;
+  s_awav_closed_chunks = 0;
+
+  // Rename only if a CTCSS/DCS tone locked or changed after file creation
+  int tone_changed = (s_awav_tone_type != s_awav_opened_tone_type) ||
+                     (s_awav_tone_type == 1 && fabsf (s_awav_ctcss_hz - s_awav_opened_ctcss_hz) > 0.05f) ||
+                     ((s_awav_tone_type == 2 || s_awav_tone_type == 3) && s_awav_dcs_code != s_awav_opened_dcs_code);
+
+  if (tone_changed && s_awav_path[0] != '\0')
+  {
+    const char * dir = (s_awav_dir[0] != '\0')
+                         ? s_awav_dir
+                         : ((opts != NULL && opts->wav_out_dir[0] != '\0') ? opts->wav_out_dir : "./WAV");
+    time_t t = (s_awav_start_time != 0) ? s_awav_start_time : time (NULL);
+    char new_base[256];
+    char new_path[1024];
+    for (int attempt = 0; attempt < 16; attempt++)
+    {
+      analog_wav_build_name (dir, t, s_awav_freq, s_awav_label,
+                             s_awav_tone_type, s_awav_ctcss_hz, s_awav_dcs_code,
+                             attempt, new_base, sizeof (new_base), new_path, sizeof (new_path));
+      struct stat dst_st;
+      if (stat (new_path, &dst_st) == 0)
+        continue;
+      if (rename (s_awav_path, new_path) == 0)
+      {
+        snprintf (s_awav_base, sizeof (s_awav_base), "%s", new_base);
+        snprintf (s_awav_path, sizeof (s_awav_path), "%s", new_path);
+        break;
+      }
+    }
+  }
+
+  if (s_awav_base[0] != '\0')
+  {
+    char * timestr_c = getTimeC();
+    fprintf (stderr, "%s [WAV] Saved %s (%.1fs)\n",
+             (timestr_c != NULL) ? timestr_c : "", s_awav_base, (double)s_awav_samples / 48000.0);
+    if (timestr_c != NULL)
+      free (timestr_c);
+  }
+
+  analog_wav_reset_meta();
+}
+
+void
+analog_wav_write (dsd_opts * opts, dsd_state * state, const short * samples_48k, int len)
+{
+  if (opts == NULL || state == NULL || samples_48k == NULL || len <= 0 ||
+      opts->analog_only != 1 || opts->dmr_stereo_wav != 1)
+    return;
+
+  long int cur_f = trunk_get_current_freq (opts, state);
+  if ((s_awav_sf != NULL || s_awav_pre_len > 0) &&
+      s_awav_freq > 0 && cur_f > 0 && labs (cur_f - s_awav_freq) > 500)
+    analog_wav_close (opts, state);
+
+  if (s_awav_sf == NULL && s_awav_pre_len == 0)
+  {
+    snprintf (s_awav_dir, sizeof (s_awav_dir), "%s",
+              (opts->wav_out_dir[0] != '\0') ? opts->wav_out_dir : "./WAV");
+    s_awav_freq = cur_f;
+    s_awav_start_time = time (NULL);
+    s_awav_samples = 0;
+    s_awav_closed_chunks = 0;
+    s_awav_tone_type = 0;
+    s_awav_ctcss_hz = 0.0f;
+    s_awav_dcs_code = 0;
+    s_awav_opened_tone_type = 0;
+    s_awav_opened_ctcss_hz = 0.0f;
+    s_awav_opened_dcs_code = 0;
+
+    const char * lbl = trunk_get_freq_label (state, cur_f);
+    const char * desc = trunk_get_freq_desc (state, cur_f);
+    if (desc != NULL && desc[0] != '\0' && (lbl == NULL || lbl[0] == '\0' || analog_wav_is_digits (lbl)))
+      snprintf (s_awav_label, sizeof (s_awav_label), "%s", desc);
+    else if (lbl != NULL && lbl[0] != '\0')
+      snprintf (s_awav_label, sizeof (s_awav_label), "%s", lbl);
+    else
+      s_awav_label[0] = '\0';
+  }
+
+  if (state->analog_tone_type != 0)
+  {
+    s_awav_tone_type = state->analog_tone_type;
+    s_awav_ctcss_hz = state->analog_ctcss_hz;
+    s_awav_dcs_code = state->analog_dcs_code;
+  }
+
+  if (s_awav_sf == NULL)
+  {
+    if (s_awav_pre_len + len < ANALOG_WAV_MIN_SAMPLES)
+    {
+      memcpy (s_awav_prebuf + s_awav_pre_len, samples_48k, (size_t)len * sizeof (short));
+      s_awav_pre_len += len;
+      s_awav_samples += (uint64_t)len;
+      s_awav_closed_chunks = 0;
+      return;
+    }
+
+    struct stat st_d;
+    if (stat (s_awav_dir, &st_d) == -1)
+      mkdir (s_awav_dir, 0700);
+
+    char cand_base[256];
+    char cand_path[1024];
+    int found = 0;
+    for (int attempt = 0; attempt < 16; attempt++)
+    {
+      analog_wav_build_name (s_awav_dir, s_awav_start_time, s_awav_freq, s_awav_label,
+                             s_awav_tone_type, s_awav_ctcss_hz, s_awav_dcs_code,
+                             attempt, cand_base, sizeof (cand_base), cand_path, sizeof (cand_path));
+      struct stat dst_st;
+      if (stat (cand_path, &dst_st) == 0)
+        continue;
+      found = 1;
+      break;
+    }
+    if (!found)
+    {
+      analog_wav_reset_meta();
+      return;
+    }
+
+    SF_INFO info;
+    memset (&info, 0, sizeof (info));
+    info.samplerate = 48000;
+    info.channels = 1;
+    info.format = SF_FORMAT_WAV | SF_FORMAT_PCM_16 | SF_ENDIAN_LITTLE;
+    s_awav_sf = sf_open (cand_path, SFM_WRITE, &info);
+    if (s_awav_sf == NULL)
+    {
+      fprintf (stderr, "Error - could not open wav output file %s\n", cand_path);
+      analog_wav_reset_meta();
+      return;
+    }
+
+    snprintf (s_awav_base, sizeof (s_awav_base), "%s", cand_base);
+    snprintf (s_awav_path, sizeof (s_awav_path), "%s", cand_path);
+    s_awav_opened_tone_type = s_awav_tone_type;
+    s_awav_opened_ctcss_hz = s_awav_ctcss_hz;
+    s_awav_opened_dcs_code = s_awav_dcs_code;
+
+    if (s_awav_pre_len > 0)
+    {
+      sf_write_short (s_awav_sf, s_awav_prebuf, s_awav_pre_len);
+      s_awav_pre_len = 0;
+    }
+  }
+
+  sf_write_short (s_awav_sf, samples_48k, len);
+  s_awav_samples += (uint64_t)len;
+  s_awav_closed_chunks = 0;
+}
+
+void
+analog_wav_tick (dsd_opts * opts, dsd_state * state, int squelch_open)
+{
+  if (s_awav_sf == NULL && s_awav_pre_len == 0)
+    return;
+
+  if (opts == NULL || opts->analog_only != 1 || opts->dmr_stereo_wav != 1)
+  {
+    analog_wav_close (opts, state);
+    return;
+  }
+
+  if (squelch_open)
+  {
+    s_awav_closed_chunks = 0;
+    return;
+  }
+
+  s_awav_closed_chunks++;
+  if (s_awav_closed_chunks >= 25) // ~500 ms closed squelch hangover at 960 samples / 48 kHz
+    analog_wav_close (opts, state);
 }
 
 void openWavOutFile (dsd_opts * opts, dsd_state * state)

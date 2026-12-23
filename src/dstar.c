@@ -62,14 +62,38 @@ void processDSTAR(dsd_opts * opts, dsd_state * state)
 void processDSTAR_HD(dsd_opts * opts, dsd_state * state)
 {
 
-  int i;
+  int i, dibit;
   int radioheaderbuffer[660];
+  char ambe_fr[4][24];
+  const int *w, *x;
 
   for (i = 0; i < 660; i++)
     radioheaderbuffer[i] = getDibit(opts, state);
 
   dstar_header_decode(state, radioheaderbuffer);
-  processDSTAR(opts, state);
+
+  // Frame 0 voice (72 bits) immediately precedes the first 24-bit DSTAR_SYNC;
+  // returning afterward lets getFrameSync() lock onto that sync and align Slow Data.
+  memset(ambe_fr, 0, sizeof(ambe_fr));
+  w = dW;
+  x = dX;
+  for (i = 0; i < 72; i++)
+  {
+    dibit = getDibit(opts, state);
+    ambe_fr[*w][*x] = dibit & 1;
+    w++;
+    x++;
+  }
+
+  soft_mbe(opts, state, NULL, ambe_fr, NULL);
+
+  if (opts->use_ncurses_terminal == 1)
+    ncursesPrinter(opts, state);
+
+  watchdog_event_history(opts, state, 0);
+  watchdog_event_current(opts, state, 0);
+
+  fprintf (stderr, "\n");
 
 }
 

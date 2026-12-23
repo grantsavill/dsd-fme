@@ -281,8 +281,8 @@ void openOSSOutput (dsd_opts * opts)
         fprintf (stderr, "ioctl channel error \n");
       }
 
-      //if using split with OSS output, and using EDACS w/ Analog, we have to use 48k
-      if (opts->frame_provoice == 1)
+      //if using split with OSS output, and using EDACS w/ Analog or -fA analog monitor, we have to use 48k
+      if (opts->frame_provoice == 1 || opts->analog_only == 1)
         opts->pulse_digi_rate_out = 48000;
 
       speed = opts->pulse_digi_rate_out; //since we have split input/output, we want to mirror pulse rate out
@@ -303,7 +303,7 @@ void openOSSOutput (dsd_opts * opts)
       //TODO: Multiple output returns based on 8k/1, 8k/2, or maybe 48k/1? (2,3,5)??
       if (opts->pulse_digi_out_channels == 2)
         opts->audio_out_type = 2; //2 for 2 channel 8k OSS 16-bit short output
-      else if (opts->frame_m17 == 1)
+      else if (opts->frame_m17 == 1 || opts->frame_tetra == 1)
         opts->audio_out_type = 2;
       else opts->audio_out_type = 5;
 
@@ -321,7 +321,10 @@ processAudio (dsd_opts * opts, dsd_state * state)
   int i, n;
   float aout_abs, max, gainfactor, gaindelta, maxbuf;
 
-  if (opts->audio_gain == (float) 0)
+  if (ambe_hw_was_frame_muted(0)) return;
+  if (!ambe_hw_is_slot_hw_decoded(0))
+    {
+      if (opts->audio_gain == (float) 0)
     {
       // detect max level
       max = 0;
@@ -402,6 +405,7 @@ processAudio (dsd_opts * opts, dsd_state * state)
         }
       state->aout_gain += ((float) 160 * gaindelta);
     }
+    }
 
   // copy audio data to output buffer and upsample if necessary
   state->audio_out_temp_buf_p = state->audio_out_temp_buf;
@@ -468,7 +472,10 @@ processAudioR (dsd_opts * opts, dsd_state * state)
 
   int i, n;
   float aout_abs, max, gainfactor, gaindelta, maxbuf;
-  if (opts->audio_gainR == (float) 0)
+  if (ambe_hw_was_frame_muted(1)) return;
+  if (!ambe_hw_is_slot_hw_decoded(1))
+    {
+      if (opts->audio_gainR == (float) 0)
     {
       // detect max level
       max = 0;
@@ -549,6 +556,7 @@ processAudioR (dsd_opts * opts, dsd_state * state)
         }
       state->aout_gainR += ((float) 160 * gaindelta);
     }
+    }
 
   // copy audio data to output buffer and upsample if necessary
   state->audio_out_temp_buf_pR = state->audio_out_temp_bufR;
@@ -606,85 +614,68 @@ processAudioR (dsd_opts * opts, dsd_state * state)
     }
 }
 
+static void write_wav_voice_samples (SNDFILE * wav, float * src, float gain)
+{
+  short aout_buf[160];
+  for (int n = 0; n < 160; n++)
+  {
+    float sample = roundf(src[n] * gain);
+    if (sample > 32767.0f)
+      sample = 32767.0f;
+    else if (sample < -32768.0f)
+      sample = -32768.0f;
+    aout_buf[n] = (short)sample;
+  }
+  sf_write_short(wav, aout_buf, 160);
+}
+
+static float resolve_wav_voice_gain (const dsd_opts * opts, int slot, float state_gain)
+{
+  if (ambe_hw_is_slot_hw_decoded(slot))
+    return 1.0f;
+  if (opts->floating_point != 1)
+    return 1.0f;
+  float opt_gain = (slot == 1) ? opts->audio_gainR : opts->audio_gain;
+  if (opt_gain > 0)
+    return opt_gain;
+  return (state_gain > 0.0f) ? state_gain : 25.0f;
+}
+
 void writeSynthesizedVoice (dsd_opts * opts, dsd_state * state)
 {
-  int n;
-  short aout_buf[160];
-  short *aout_buf_p;
+  if (ambe_hw_was_frame_muted(0)) return;
+  if (opts->wav_out_f == NULL) return;
 
-  aout_buf_p = aout_buf;
-  state->audio_out_temp_buf_p = state->audio_out_temp_buf;
-
-  for (n = 0; n < 160; n++)
-  {
-    if (*state->audio_out_temp_buf_p > (float) 32767)
-      {
-        *state->audio_out_temp_buf_p = (float) 32767;
-      }
-    else if (*state->audio_out_temp_buf_p < (float) -32768)
-      {
-        *state->audio_out_temp_buf_p = (float) -32768;
-      }
-      *aout_buf_p = (short) *state->audio_out_temp_buf_p;
-      aout_buf_p++;
-      state->audio_out_temp_buf_p++;
-  }
-
-  sf_write_short(opts->wav_out_f, aout_buf, 160);
-
+  write_wav_voice_samples(opts->wav_out_f, state->audio_out_temp_buf,
+                          resolve_wav_voice_gain(opts, 0, state->aout_gain));
 }
 
 void writeSynthesizedVoiceR (dsd_opts * opts, dsd_state * state)
 {
-  int n;
-  short aout_buf[160];
-  short *aout_buf_p;
+  if (ambe_hw_was_frame_muted(1)) return;
+  if (opts->wav_out_fR == NULL) return;
 
-  aout_buf_p = aout_buf;
-  state->audio_out_temp_buf_pR = state->audio_out_temp_bufR;
-
-  for (n = 0; n < 160; n++)
-  {
-    if (*state->audio_out_temp_buf_pR > (float) 32767)
-      {
-        *state->audio_out_temp_buf_pR = (float) 32767;
-      }
-    else if (*state->audio_out_temp_buf_pR < (float) -32768)
-      {
-        *state->audio_out_temp_buf_pR = (float) -32768;
-      }
-      *aout_buf_p = (short) *state->audio_out_temp_buf_pR;
-      aout_buf_p++;
-      state->audio_out_temp_buf_pR++;
-  }
-
-  sf_write_short(opts->wav_out_fR, aout_buf, 160);
-
+  write_wav_voice_samples(opts->wav_out_fR, state->audio_out_temp_bufR,
+                          resolve_wav_voice_gain(opts, 1, state->aout_gainR));
 }
 
 //short Mono to Stereo version for new static .wav files in stereo format for TDMA
 void writeSynthesizedVoiceMS (dsd_opts * opts, dsd_state * state)
 {
+  if (ambe_hw_was_frame_muted(0)) return;
+  if (opts->wav_out_f == NULL) return;
   int n;
   short aout_buf[160];
-  short *aout_buf_p;
-
-  aout_buf_p = aout_buf;
-  state->audio_out_temp_buf_p = state->audio_out_temp_buf;
+  float gain = resolve_wav_voice_gain(opts, 0, state->aout_gain);
 
   for (n = 0; n < 160; n++)
   {
-    if (*state->audio_out_temp_buf_p > (float) 32767)
-      {
-        *state->audio_out_temp_buf_p = (float) 32767;
-      }
-    else if (*state->audio_out_temp_buf_p < (float) -32768)
-      {
-        *state->audio_out_temp_buf_p = (float) -32768;
-      }
-      *aout_buf_p = (short) *state->audio_out_temp_buf_p;
-      aout_buf_p++;
-      state->audio_out_temp_buf_p++;
+    float sample = roundf(state->audio_out_temp_buf[n] * gain);
+    if (sample > (float) 32767)
+      sample = (float) 32767;
+    else if (sample < (float) -32768)
+      sample = (float) -32768;
+    aout_buf[n] = (short) sample;
   }
 
   short ss[320];
@@ -719,8 +710,8 @@ playSynthesizedVoice (dsd_opts * opts, dsd_state * state)
   ssize_t result;
   UNUSED(result);
 
-  //don't synthesize voice if slot is turned off
-  if (opts->slot1_on == 0)
+  //don't synthesize voice if slot is turned off or LCN Finder is actively scanning
+  if (opts->slot1_on == 0 || dmr_lcn_finder_is_audio_muted(opts))
   {
     //clear any previously buffered audio
     state->audio_out_float_buf_p = state->audio_out_float_buf + 100;
@@ -773,6 +764,17 @@ playSynthesizedVoiceR (dsd_opts * opts, dsd_state * state)
 {
   ssize_t result;
   UNUSED(result);
+
+  if (dmr_lcn_finder_is_audio_muted(opts))
+  {
+    state->audio_out_float_buf_pR = state->audio_out_float_bufR + 100;
+    state->audio_out_buf_pR = state->audio_out_bufR + 100;
+    memset (state->audio_out_float_bufR, 0, 100 * sizeof (float));
+    memset (state->audio_out_bufR, 0, 100 * sizeof (short));
+    state->audio_out_idx2R = 0;
+    state->audio_out_idxR = 0;
+    return;
+  }
 
   if (state->audio_out_idxR > opts->delay)
   {
@@ -909,7 +911,9 @@ openAudioInDevice (dsd_opts * opts)
   //   }
   // }
 
-  else if(strncmp(opts->audio_in_dev, "rtl", 3) == 0)
+  else if(strncmp(opts->audio_in_dev, "rtl", 3) == 0 ||
+          (strncmp(opts->audio_in_dev, "spyserver", 9) == 0 &&
+           (opts->audio_in_dev[9] == '\0' || opts->audio_in_dev[9] == ':')))
   {
     #ifdef USE_RTLSDR
     opts->audio_in_type = 3;

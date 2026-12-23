@@ -9,7 +9,7 @@
 # If you paid for, or were otherwise fleeced for this software, DEMAND YOUR MONEY BACK!
 #
 # This software is designed to be used with an SDR receiver (like SDR++ or SDR#) with TCP input,
-# RTL Input, media file playback over virtual cables or null-sinks, or a Discriminator Tap input
+# RTL/SpyServer Input, media file playback over virtual cables or null-sinks, or a Discriminator Tap input
 #
 # The complete options list can be seen by viewing complete_usage_options.ans
 # Many examples can be found in example_options.ans
@@ -18,6 +18,7 @@
 ###
 #### IMPORTANT!  Set your dsd-fme options here! ####
 # Example : opts=' -ft -i rtl:0:460.350M:0:-1:8 -N -Z '
+# Example : opts=' -fs -i spyserver:192.168.1.10 -T -C dmr_t3_chan.csv -N -Z '
 ####
 # set options to pass to dsd-fme
 opts=' -N -Z '

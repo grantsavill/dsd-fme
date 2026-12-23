@@ -314,22 +314,28 @@ void edacs_analog(dsd_opts * opts, dsd_state * state, int afs, unsigned char lcn
       for (i = 0; i < 960; i++)
       {
         get_rtlsdr_sample(&sample, opts, state);
-        sample *= opts->rtl_volume_multiplier;
-        analog1[i] = sample;
+        int scaled = (int)sample * opts->rtl_volume_multiplier;
+        if (scaled > 32767) scaled = 32767;
+        else if (scaled < -32768) scaled = -32768;
+        analog1[i] = (short)scaled;
       }
 
       for (i = 0; i < 960; i++)
       {
         get_rtlsdr_sample(&sample, opts, state);
-        sample *= opts->rtl_volume_multiplier;
-        analog2[i] = sample;
+        int scaled = (int)sample * opts->rtl_volume_multiplier;
+        if (scaled > 32767) scaled = 32767;
+        else if (scaled < -32768) scaled = -32768;
+        analog2[i] = (short)scaled;
       }
 
       for (i = 0; i < 960; i++)
       {
         get_rtlsdr_sample(&sample, opts, state);
-        sample *= opts->rtl_volume_multiplier;
-        analog3[i] = sample;
+        int scaled = (int)sample * opts->rtl_volume_multiplier;
+        if (scaled > 32767) scaled = 32767;
+        else if (scaled < -32768) scaled = -32768;
+        analog3[i] = (short)scaled;
       }
       //the rtl rms value works properly without needing a 'hard' squelch value
       rms = rtl_return_rms();

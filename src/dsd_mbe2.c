@@ -108,7 +108,7 @@ void soft_mbe (dsd_opts * opts, dsd_state * state, char imbe_fr[8][23], char amb
   }
 
   //D-STAR AMBE
-  else if (state->synctype == 6 || state->synctype == 7)
+  else if (state->synctype == 6 || state->synctype == 7 || state->synctype == 18 || state->synctype == 19)
   {
     soft_demod_ambe_dstar(opts, state, ambe_fr, ambe_d);
     if(opts->payload == 1)

@@ -281,7 +281,7 @@ void decodeM17PKT(dsd_opts * opts, dsd_state * state, uint8_t * input, int len)
 
     if (validity & 0x2)
     {
-      fprintf (stderr, " Speed: %.1f km/h;", speed_float);
+      fprintf (stderr, " Speed: %.0f mph;", speed_float * 0.621371f);
       fprintf (stderr, " Bearing: %d%s;", bearing, deg_glyph);
     }
 
@@ -307,8 +307,8 @@ void decodeM17PKT(dsd_opts * opts, dsd_state * state, uint8_t * input, int len)
     else                        sprintf (st, "%02X", station_type);
 
     //TODO: This to ncurses display?
-    sprintf (state->m17_gnss_string, "(%f, %f); Alt: %.1f; Spd: %.1f; Ber: %d; St: %s;",
-      lat_float, lon_float, altitude_float, speed_float, bearing, st);
+    sprintf (state->m17_gnss_string, "(%f, %f); Alt: %.1f; Speed: %.0f mph; Ber: %d; St: %s;",
+      lat_float, lon_float, altitude_float, speed_float * 0.621371f, bearing, st);
 
     //now it is okay to change the protocol to 0x81
     if (protocol == 0x91) //PDU variant of GNSS

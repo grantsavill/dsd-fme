@@ -84,20 +84,28 @@ void lip_protocol_decoder (dsd_opts * opts, dsd_state * state, uint8_t * input)
   float K = (float)hor_vel;
   float B = 0.0f;
 
-  if (hor_vel > 28)
-    v = C * (pow(1+x, K-A)) + B; //I think this pow function is set up correctly
-  else v = (float)hor_vel;
+  if (hor_vel < 127)
+  {
+    if (hor_vel > 28)
+      v = C * (pow(1+x, K-A)) + B;
+    else
+      v = (float)hor_vel;
+  }
 
-  float dir = (((float)dir_tra + 11.25f)/22.5f); //page 68, Table 6.45
+  float dir = (float)(dir_tra & 0x0F) * 22.5f; //page 68, Table 6.45
 
   //truncated and rounded forms
   int vt = (int)v;
+  int vt_mph = (int)(v * 0.621371f + 0.5f);
   int dt = (int)dir;
 
   //sanity check
   if (fabs (latitude) < 90 && fabs(longitude) < 180)
   {
-    fprintf (stderr, "Src(Hash); %03d;  Lat: %.5lf%s%s Lon: %.5lf%s%s (%.5lf, %.5lf); Spd: %d km/h; Dir: %d%s",add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, lat_sf * latitude, lon_sf * longitude, vt, dt, deg_glyph);
+    if (hor_vel < 127)
+      fprintf (stderr, "Src(Hash); %03d;  Lat: %.5lf%s%s Lon: %.5lf%s%s (%.5lf, %.5lf); Speed: %d mph; Dir: %d%s", add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, lat_sf * latitude, lon_sf * longitude, vt_mph, dt, deg_glyph);
+    else
+      fprintf (stderr, "Src(Hash); %03d;  Lat: %.5lf%s%s Lon: %.5lf%s%s (%.5lf, %.5lf); Dir: %d%s", add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, lat_sf * latitude, lon_sf * longitude, dt, deg_glyph);
 
     //6.3.63 Position Error
     uint16_t position_error = 2 * pow(10, pos_err); //2 * 10^pos_err
@@ -115,18 +123,21 @@ void lip_protocol_decoder (dsd_opts * opts, dsd_state * state, uint8_t * input)
     if (time_elapsed == 3) fprintf (stderr, " TE: NA or UNK;"); //not applicable or unknown
 
     //save to array for ncurses
+    char spd_str[24] = "";
+    if (hor_vel < 127)
+      snprintf (spd_str, sizeof(spd_str), "; Speed: %d mph", vt_mph);
     if (pos_err != 0x7)
     {
-      sprintf (state->dmr_embedded_gps[slot], "%03d; LIP: %.5lf%s%s %.5lf%s%s; Err: %dm; Spd: %d km/h; Dir: %d%s", add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, position_error, vt, dt, deg_glyph);
+      sprintf (state->dmr_embedded_gps[slot], "%03d; LIP: %.5lf%s%s %.5lf%s%s; Err: %dm%s; Dir: %d%s", add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, position_error, spd_str, dt, deg_glyph);
     }
-    else sprintf (state->dmr_embedded_gps[slot], "%03d; LIP: %.5lf%s%s %.5lf%s%s Unknown Pos Err; Spd: %d km/h; Dir %d%s", add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, vt, dt, deg_glyph);
+    else sprintf (state->dmr_embedded_gps[slot], "%03d; LIP: %.5lf%s%s %.5lf%s%s Unknown Pos Err%s; Dir: %d%s", add_hash, latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr, spd_str, dt, deg_glyph);
 
     //save to event history string
     sprintf (state->event_history_s[slot].Event_History_Items[0].gps_s, "%s", state->dmr_embedded_gps[slot]);
 
     //save to LRRP report for mapping/logging
     FILE * pFile; //file pointer
-    if (opts->lrrp_file_output == 1)
+    if (opts->lrrp_file_output == 1 && !state->dmr_pdu_crc_err[slot & 1])
     {
 
       char * datestr = getDateS();
@@ -139,10 +150,13 @@ void lip_protocol_decoder (dsd_opts * opts, dsd_state * state, uint8_t * input)
         fprintf (pFile, "%s\t", datestr );
         fprintf (pFile, "%s\t", timestr );
         fprintf (pFile, "%08d\t", add_hash);
-        fprintf (pFile, "%.5lf\t", latitude);
-        fprintf (pFile, "%.5lf\t", longitude);
-        fprintf (pFile, "%d\t", vt); //speed in km/h
-        fprintf (pFile, "%d\t", dt); //direction of travel
+        fprintf (pFile, "%.5lf\t", lat_sf * latitude);
+        fprintf (pFile, "%.5lf", lon_sf * longitude);
+        if (hor_vel < 127)
+        {
+          fprintf (pFile, "\t%d", vt); //speed in km/h
+          fprintf (pFile, "\t%d", dt); //direction of travel
+        }
         fprintf (pFile, "\n");
         fclose (pFile);
       }
@@ -215,7 +229,7 @@ void nmea_iec_61162_1 (dsd_opts * opts, dsd_state * state, uint8_t * input, uint
   //speed conversion
   float fmps, fmph, fkph = 0.0f; //conversion of knots to mps, kph, and mph values
   fmps = (float)nmea_speed * 0.514444; UNUSED(fmps);
-  fmph = (float)nmea_speed * 1.15078f; UNUSED(fmph);
+  fmph = (float)nmea_speed * 1.15078f;
   fkph = (float)nmea_speed * 1.852f;
 
   //calculate decimal representation of latidude and longitude (need some samples to test)
@@ -229,9 +243,9 @@ void nmea_iec_61162_1 (dsd_opts * opts, dsd_state * state, uint8_t * input, uint
 
   //Speed in Knots
   if (nmea_speed > 126)
-    fprintf (stderr, " SPD > 126 knots or %f kph;", fkph);
+    fprintf (stderr, " Speed: >126 knots (%.0f mph);", fmph);
   else
-    fprintf (stderr, " SPD: %d knots; %f kph;", nmea_speed, fkph);
+    fprintf (stderr, " Speed: %d knots (%.0f mph);", nmea_speed, fmph);
 
   //Print UTC Time and COG according to Format Type
   if (type == 1)
@@ -266,8 +280,9 @@ void nmea_iec_61162_1 (dsd_opts * opts, dsd_state * state, uint8_t * input, uint
       fprintf (pFile, "%08d\t", src);
       fprintf (pFile, "%.6lf\t", latitude);
       fprintf (pFile, "%.6lf\t", longitude);
-      fprintf (pFile, "%d\t ", s);
-      fprintf (pFile, "%d\t ", a);
+      fprintf (pFile, "%d", s);
+      if (type == 2)
+        fprintf (pFile, "\t%d", a);
       fprintf (pFile, "\n");
       fclose (pFile);
     }
@@ -342,7 +357,7 @@ void harris_lptt (dsd_opts * opts, dsd_state * state, uint8_t * input, uint32_t 
   uint32_t speed_knots = (speed_high << 4) | speed_low; //tenths of degrees
   float fmps, fmph, fkph = 0.0f; //conversion of knots to mps, kph, and mph values
   fmps = ((float)speed_knots / 10.0f) * 0.514444; UNUSED(fmps);
-  fmph = ((float)speed_knots / 10.0f) * 1.15078f; UNUSED(fmph);
+  fmph = ((float)speed_knots / 10.0f) * 1.15078f;
   fkph = ((float)speed_knots / 10.0f) * 1.852f;   UNUSED(fkph);
 
   //seconds since midnight as a 17-bit representation and calculation to HHMMSS format
@@ -382,7 +397,7 @@ void harris_lptt (dsd_opts * opts, dsd_state * state, uint8_t * input, uint32_t 
       fprintf (stderr, " GPS: Not Enabled / No Hardware Present;");
 
     fprintf (stderr, " COG: %f%s;", course_deg, deg_glyph);
-    fprintf (stderr, " SPD: %f k/h;", fkph);
+    fprintf (stderr, " Speed: %.0f mph;", fmph);
 
     if (sec_m != 0x1FFFF) // && sec_m != 0 (so says the doc, but midnight is a valid time)
       fprintf (stderr, " T: %02d:%02d:%02d;", thour, tmin, tsec);
@@ -432,9 +447,12 @@ void harris_lptt (dsd_opts * opts, dsd_state * state, uint8_t * input, uint32_t 
       fprintf (pFile, "%s\t", timestr );
       fprintf (pFile, "%08d\t", src);
       fprintf (pFile, "%.6lf\t", lat_DDMMmm);
-      fprintf (pFile, "%.6lf\t", lon_DDMMmm);
-      fprintf (pFile, "%d\t ", s);
-      fprintf (pFile, "%d\t ", a);
+      fprintf (pFile, "%.6lf", lon_DDMMmm);
+      if (phase == 2)
+      {
+        fprintf (pFile, "\t%d", s);
+        fprintf (pFile, "\t%d", a);
+      }
       fprintf (pFile, "\n");
       fclose (pFile);
     }
@@ -537,8 +555,8 @@ void dmr_embedded_gps (dsd_opts * opts, dsd_state * state, uint8_t lc_bits[])
       else sprintf (state->dmr_embedded_gps[slot], "GPS: %.5lf%s%s %.5lf%s%s Unknown Pos Err", latitude, deg_glyph, latstr, longitude, deg_glyph, lonstr);
 
       uint32_t src = 0;
-      if (slot == 0) src = state->lasttg;
-      if (slot == 1) src = state->lasttgR;
+      if (slot == 0) src = state->lastsrc;
+      if (slot == 1) src = state->lastsrcR;
 
       //save to event history string
       // if (state->event_history_s[slot].Event_History_Items[0].source_id == src)
@@ -559,12 +577,20 @@ void dmr_embedded_gps (dsd_opts * opts, dsd_state * state, uint8_t lc_bits[])
           fprintf (pFile, "%s\t", datestr );
           fprintf (pFile, "%s\t", timestr );
           fprintf (pFile, "%08d\t", src);
-          fprintf (pFile, "%.5lf\t", latitude);
-          fprintf (pFile, "%.5lf\t", longitude);
-          fprintf (pFile, "0\t " ); //zero for velocity
-          fprintf (pFile, "0\t " ); //zero for azimuth
-          fprintf (pFile, "\n");
+          fprintf (pFile, "%.5lf\t", lat_sf * latitude);
+          fprintf (pFile, "%.5lf\n", lon_sf * longitude);
           fclose (pFile);
+        }
+
+        if (timestr != NULL)
+        {
+          free (timestr);
+          timestr = NULL;
+        }
+        if (datestr != NULL)
+        {
+          free (datestr);
+          datestr = NULL;
         }
       }
     }
@@ -671,10 +697,7 @@ void apx_embedded_gps (dsd_opts * opts, dsd_state * state, uint8_t lc_bits[])
           fprintf (pFile, "%s\t", timestr );
           fprintf (pFile, "%08d\t", src);
           fprintf (pFile, "%.5lf\t", latitude);
-          fprintf (pFile, "%.5lf\t", longitude);
-          fprintf (pFile, "0\t " ); //zero for velocity
-          fprintf (pFile, "0\t " ); //zero for azimuth
-          fprintf (pFile, "\n");
+          fprintf (pFile, "%.5lf\n", longitude);
           fclose (pFile);
         }
 
@@ -781,7 +804,7 @@ void nxdn_gps_report(dsd_opts * opts, dsd_state * state, uint8_t * input, uint32
 
   //Report
   fprintf (stderr, "\n GPS: (%f%s, %f%s) ", latitude, deg_glyph, longitude, deg_glyph);
-  fprintf (stderr, "Speed: %lf k/h; ", speed);
+  fprintf (stderr, "Speed: %.0lf mph; ", speed * 0.621371);
   fprintf (stderr, "COG: %lf; ", heading);
   fprintf (stderr, "Elevation: %i; ", elevation);
   fprintf (stderr, "Date: %04d/%02d/%02d ", year, month, day);
@@ -816,8 +839,8 @@ void nxdn_gps_report(dsd_opts * opts, dsd_state * state, uint8_t * input, uint32
       fprintf (pFile, "%08d\t", src);
       fprintf (pFile, "%.6lf\t", latitude);
       fprintf (pFile, "%.6lf\t", longitude);
-      fprintf (pFile, "%d\t ", s);
-      fprintf (pFile, "%d\t ", a);
+      fprintf (pFile, "%d\t", s);
+      fprintf (pFile, "%d", a);
       fprintf (pFile, "\n");
       fclose (pFile);
     }
