@@ -27,9 +27,14 @@
 #include <signal.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <atomic>
 #include <queue>
 #include <rtl-sdr.h>
 #include "dsd.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 #define DEFAULT_SAMPLE_RATE		48000
 #define DEFAULT_BUF_LENGTH		(1 * 16384)
@@ -492,10 +497,198 @@ long int rms(int16_t *samples, int len, int step)
 	return rms_val;
 }
 
+static std::atomic<int> g_rtl_afc_enabled(1);
+static std::atomic<int> g_rtl_afc_cache_enabled(1);
+static std::atomic<int> g_rtl_afc_reset(0);
+static std::atomic<int> g_rtl_afc_clear_acc(0);
+static std::atomic<int> g_rtl_afc_hz_disp(0);
+static std::atomic<uint32_t> g_rtl_afc_target_freq(0);
+
+static const size_t RTL_AFC_CACHE_SIZE = 128u;
+struct RtlAfcCacheEntry {
+	uint32_t freq_hz;
+	double afc_hz;
+	uint64_t stamp;
+};
+static RtlAfcCacheEntry g_rtl_afc_cache[RTL_AFC_CACHE_SIZE] = {};
+static uint64_t g_rtl_afc_cache_stamp = 0;
+static uint32_t g_rtl_afc_active_freq = 0;
+static bool g_rtl_afc_has_lock = false;
+static int g_rtl_afc_stage = 0; // 0=fast acquire, 1=fine-tune, 2=locked hold
+static int g_rtl_afc_settle_cnt = 0;
+static size_t g_rtl_afc_holdoff = 0;
+
+static void rtl_afc_cache_clear(void)
+{
+	memset(g_rtl_afc_cache, 0, sizeof(g_rtl_afc_cache));
+	g_rtl_afc_cache_stamp = 0;
+}
+
+static void rtl_afc_cache_save(uint32_t freq_hz, double hz)
+{
+	if (freq_hz == 0) {
+		return;
+	}
+	size_t victim = 0;
+	uint64_t oldest = g_rtl_afc_cache[0].stamp;
+	for (size_t i = 0; i < RTL_AFC_CACHE_SIZE; i++) {
+		if (g_rtl_afc_cache[i].freq_hz == freq_hz) {
+			g_rtl_afc_cache[i].afc_hz = hz;
+			g_rtl_afc_cache[i].stamp = ++g_rtl_afc_cache_stamp;
+			return;
+		}
+		if (g_rtl_afc_cache[i].freq_hz == 0) {
+			victim = i;
+			break;
+		}
+		if (g_rtl_afc_cache[i].stamp < oldest) {
+			oldest = g_rtl_afc_cache[i].stamp;
+			victim = i;
+		}
+	}
+	g_rtl_afc_cache[victim].freq_hz = freq_hz;
+	g_rtl_afc_cache[victim].afc_hz = hz;
+	g_rtl_afc_cache[victim].stamp = ++g_rtl_afc_cache_stamp;
+}
+
+static bool rtl_afc_cache_lookup(uint32_t freq_hz, double *hz_out)
+{
+	if (freq_hz == 0) {
+		return false;
+	}
+	for (size_t i = 0; i < RTL_AFC_CACHE_SIZE; i++) {
+		if (g_rtl_afc_cache[i].freq_hz == freq_hz) {
+			g_rtl_afc_cache[i].stamp = ++g_rtl_afc_cache_stamp;
+			if (hz_out) {
+				*hz_out = g_rtl_afc_cache[i].afc_hz;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+static double g_rtl_afc_hz = 0.0;
+static double g_rtl_afc_phase = 0.0;
+static double g_rtl_afc_prev_r = 0.0;
+static double g_rtl_afc_prev_j = 0.0;
+static int g_rtl_afc_have_prev = 0;
+static double g_rtl_afc_cr_sum = 0.0;
+static double g_rtl_afc_cj_sum = 0.0;
+static double g_rtl_afc_p_sum = 0.0;
+static double g_rtl_afc_p2_sum = 0.0;
+static size_t g_rtl_afc_n = 0;
+
 void full_demod(struct demod_state *d)
 {
 	int i, ds_p;
 	int sr = 0;
+	bool afc_en = (d->mode_demod == &fm_demod) &&
+	              (g_rtl_afc_enabled.load(std::memory_order_relaxed) != 0);
+	bool afc_cache_en = (g_rtl_afc_cache_enabled.load(std::memory_order_relaxed) != 0);
+	if (d->mode_demod == &fm_demod) {
+		if (g_rtl_afc_reset.exchange(0, std::memory_order_acq_rel) || !afc_en) {
+			g_rtl_afc_hz = 0.0;
+			g_rtl_afc_phase = 0.0;
+			g_rtl_afc_prev_r = 0.0;
+			g_rtl_afc_prev_j = 0.0;
+			g_rtl_afc_have_prev = 0;
+			g_rtl_afc_cr_sum = 0.0;
+			g_rtl_afc_cj_sum = 0.0;
+			g_rtl_afc_p_sum = 0.0;
+			g_rtl_afc_p2_sum = 0.0;
+			g_rtl_afc_n = 0;
+			g_rtl_afc_has_lock = false;
+			g_rtl_afc_stage = 0;
+			g_rtl_afc_settle_cnt = 0;
+			g_rtl_afc_active_freq = afc_en ? g_rtl_afc_target_freq.load(std::memory_order_acquire) : 0u;
+			g_rtl_afc_holdoff = (afc_en && g_rtl_afc_active_freq > 0 && d->rate_in > 0)
+				? (size_t)((double)d->rate_in * 0.10) : 0u;
+			rtl_afc_cache_clear();
+			(void)g_rtl_afc_clear_acc.exchange(0, std::memory_order_acq_rel);
+			g_rtl_afc_hz_disp.store(0, std::memory_order_relaxed);
+		} else {
+			uint32_t target = g_rtl_afc_target_freq.load(std::memory_order_acquire);
+			bool cleared = (g_rtl_afc_clear_acc.exchange(0, std::memory_order_acq_rel) != 0);
+			if (target != g_rtl_afc_active_freq) {
+				if (afc_cache_en && g_rtl_afc_active_freq > 0 && g_rtl_afc_has_lock) {
+					rtl_afc_cache_save(g_rtl_afc_active_freq, g_rtl_afc_hz);
+				}
+				uint32_t prev_freq = g_rtl_afc_active_freq;
+				g_rtl_afc_active_freq = target;
+				double saved_hz = 0.0;
+				if (afc_cache_en && rtl_afc_cache_lookup(target, &saved_hz)) {
+					double max_afc = (d->rate_in > 0) ? fmin(3000.0, 0.45 * (double)d->rate_in) : 3000.0;
+					if (max_afc < 1000.0) max_afc = 1000.0;
+					if (saved_hz > max_afc) saved_hz = max_afc;
+					if (saved_hz < -max_afc) saved_hz = -max_afc;
+					g_rtl_afc_hz = saved_hz;
+					g_rtl_afc_has_lock = true;
+					g_rtl_afc_stage = 1;
+					g_rtl_afc_settle_cnt = 0;
+				} else {
+					g_rtl_afc_hz = 0.0;
+					g_rtl_afc_has_lock = false;
+					g_rtl_afc_stage = 0;
+					g_rtl_afc_settle_cnt = 0;
+				}
+				g_rtl_afc_phase = 0.0;
+				g_rtl_afc_prev_r = 0.0;
+				g_rtl_afc_prev_j = 0.0;
+				g_rtl_afc_have_prev = 0;
+				g_rtl_afc_cr_sum = 0.0;
+				g_rtl_afc_cj_sum = 0.0;
+				g_rtl_afc_p_sum = 0.0;
+				g_rtl_afc_p2_sum = 0.0;
+				g_rtl_afc_n = 0;
+				g_rtl_afc_holdoff = (prev_freq > 0 && target > 0 && d->rate_in > 0)
+					? (size_t)((double)d->rate_in * 0.10) : 0u;
+				g_rtl_afc_hz_disp.store((int)lround(g_rtl_afc_hz), std::memory_order_relaxed);
+			} else if (cleared) {
+				g_rtl_afc_prev_r = 0.0;
+				g_rtl_afc_prev_j = 0.0;
+				g_rtl_afc_have_prev = 0;
+				g_rtl_afc_cr_sum = 0.0;
+				g_rtl_afc_cj_sum = 0.0;
+				g_rtl_afc_p_sum = 0.0;
+				g_rtl_afc_p2_sum = 0.0;
+				g_rtl_afc_n = 0;
+			}
+		}
+	}
+
+	bool afc_mixed = false;
+	if (afc_en && (g_rtl_afc_hz != 0.0 || g_rtl_afc_phase != 0.0) && dongle.rate > 0) {
+		double nco_r = cos(g_rtl_afc_phase);
+		double nco_j = sin(g_rtl_afc_phase);
+		double dphi = (2.0 * M_PI * g_rtl_afc_hz) / (double)dongle.rate;
+		double step_r = cos(dphi);
+		double step_j = sin(dphi);
+		for (i = 0; i < d->lp_len - 1; i += 2) {
+			double ri = (double)d->lowpassed[i] - 0.5;
+			double rq = (double)d->lowpassed[i + 1] - 0.5;
+			double mi = ri * nco_r + rq * nco_j;
+			double mq = rq * nco_r - ri * nco_j;
+			if (mi > 127.0) mi = 127.0;
+			if (mi < -127.0) mi = -127.0;
+			if (mq > 127.0) mq = 127.0;
+			if (mq < -127.0) mq = -127.0;
+			d->lowpassed[i] = (int16_t)lround(mi);
+			d->lowpassed[i + 1] = (int16_t)lround(mq);
+			double nr = nco_r * step_r - nco_j * step_j;
+			double nj = nco_r * step_j + nco_j * step_r;
+			nco_r = nr;
+			nco_j = nj;
+			if (((i >> 1) & 1023) == 1023) {
+				double inv = 1.0 / sqrt(nco_r * nco_r + nco_j * nco_j);
+				nco_r *= inv;
+				nco_j *= inv;
+			}
+		}
+		g_rtl_afc_phase = atan2(nco_j, nco_r);
+		afc_mixed = true;
+	}
+
 	ds_p = d->downsample_passes;
 	if (ds_p) {
 		for (i=0; i < ds_p; i++) {
@@ -514,15 +707,136 @@ void full_demod(struct demod_state *d)
 		low_pass(d);
 	}
 	/* power squelch */
+	bool squelched = false;
 	if (d->squelch_level) {
 		sr = rms(d->lowpassed, d->lp_len, 1);
 		if (sr < d->squelch_level) {
 			d->squelch_hits++;
+			squelched = true;
 			for (i=0; i<d->lp_len; i++) {
 				d->lowpassed[i] = 0;
 			}
 		} else {
 			d->squelch_hits = 0;}
+	}
+	if (afc_en && d->rate_in > 0 && d->lp_len >= 2) {
+		if (squelched) {
+			size_t pairs = (size_t)(d->lp_len / 2);
+			g_rtl_afc_holdoff = (g_rtl_afc_holdoff > pairs) ? (g_rtl_afc_holdoff - pairs) : 0u;
+			g_rtl_afc_have_prev = 0;
+		} else {
+			double dc_bias = afc_mixed ? 0.0 : (0.5 * (double)d->downsample);
+			for (i = 0; i < d->lp_len - 1; i += 2) {
+				if (g_rtl_afc_holdoff > 0) {
+					g_rtl_afc_holdoff--;
+					continue;
+				}
+				double r = (double)d->lowpassed[i] - dc_bias;
+				double j = (double)d->lowpassed[i + 1] - dc_bias;
+				double p = r * r + j * j;
+				if (g_rtl_afc_have_prev) {
+					double cr = r * g_rtl_afc_prev_r + j * g_rtl_afc_prev_j;
+					double cj = j * g_rtl_afc_prev_r - r * g_rtl_afc_prev_j;
+					g_rtl_afc_cr_sum += cr;
+					g_rtl_afc_cj_sum += cj;
+					g_rtl_afc_p_sum += p;
+					g_rtl_afc_p2_sum += p * p;
+					g_rtl_afc_n++;
+				}
+				g_rtl_afc_prev_r = r;
+				g_rtl_afc_prev_j = j;
+				g_rtl_afc_have_prev = 1;
+			}
+			size_t afc_win = (size_t)((double)d->rate_in * ((g_rtl_afc_stage == 0) ? 0.05 : 0.50));
+			size_t min_win = (g_rtl_afc_stage == 0) ? 256u : 2560u;
+			if (afc_win < min_win) afc_win = min_win;
+			if (g_rtl_afc_n >= afc_win) {
+				double inv_n = 1.0 / (double)g_rtl_afc_n;
+				double mean_p = g_rtl_afc_p_sum * inv_n;
+				double mean_p2 = g_rtl_afc_p2_sum * inv_n;
+				double flatness = (mean_p2 > 0.0) ? ((mean_p * mean_p) / mean_p2) : 0.0;
+				if (mean_p > 100.0 && flatness > 0.70 &&
+				    (g_rtl_afc_cr_sum != 0.0 || g_rtl_afc_cj_sum != 0.0)) {
+					double err_hz = atan2(g_rtl_afc_cj_sum, g_rtl_afc_cr_sum) * ((double)d->rate_in / (2.0 * M_PI));
+					if (fabs(err_hz) <= 3500.0) {
+						double max_afc = fmin(3000.0, 0.45 * (double)d->rate_in);
+						if (max_afc < 1000.0) max_afc = 1000.0;
+						double step = 0.0;
+						bool apply_step = false;
+						if (g_rtl_afc_stage == 0) {
+							step = 0.25 * err_hz;
+							if (step > 400.0) step = 400.0;
+							if (step < -400.0) step = -400.0;
+							apply_step = true;
+							if (fabs(err_hz) < 120.0) {
+								g_rtl_afc_settle_cnt++;
+								if (g_rtl_afc_settle_cnt >= 2) {
+									g_rtl_afc_stage = 1;
+									g_rtl_afc_settle_cnt = 0;
+								}
+							} else {
+								g_rtl_afc_settle_cnt = 0;
+							}
+						} else if (g_rtl_afc_stage == 1) {
+							if (fabs(err_hz) > 350.0) {
+								g_rtl_afc_stage = 0;
+								g_rtl_afc_settle_cnt = 0;
+								g_rtl_afc_has_lock = false;
+								step = 0.25 * err_hz;
+								if (step > 400.0) step = 400.0;
+								if (step < -400.0) step = -400.0;
+								apply_step = true;
+							} else if (fabs(err_hz) < 15.0) {
+								g_rtl_afc_stage = 2;
+								g_rtl_afc_settle_cnt = 0;
+							} else {
+								step = 0.50 * err_hz;
+								if (step > 150.0) step = 150.0;
+								if (step < -150.0) step = -150.0;
+								apply_step = true;
+								g_rtl_afc_settle_cnt++;
+								if (g_rtl_afc_settle_cnt >= 4 && fabs(err_hz) < 35.0) {
+									g_rtl_afc_stage = 2;
+									g_rtl_afc_settle_cnt = 0;
+								}
+							}
+						} else {
+							if (fabs(err_hz) > 350.0) {
+								g_rtl_afc_stage = 0;
+								g_rtl_afc_settle_cnt = 0;
+								g_rtl_afc_has_lock = false;
+								step = 0.25 * err_hz;
+								if (step > 400.0) step = 400.0;
+								if (step < -400.0) step = -400.0;
+								apply_step = true;
+							} else if (fabs(err_hz) >= 35.0) {
+								step = 0.10 * err_hz;
+								if (step > 80.0) step = 80.0;
+								if (step < -80.0) step = -80.0;
+								apply_step = true;
+							}
+						}
+						if (apply_step) {
+							g_rtl_afc_hz += step;
+							if (g_rtl_afc_hz > max_afc) g_rtl_afc_hz = max_afc;
+							if (g_rtl_afc_hz < -max_afc) g_rtl_afc_hz = -max_afc;
+							if (g_rtl_afc_stage >= 1) {
+								g_rtl_afc_has_lock = true;
+								if (afc_cache_en && g_rtl_afc_active_freq > 0) {
+									rtl_afc_cache_save(g_rtl_afc_active_freq, g_rtl_afc_hz);
+								}
+							}
+							g_rtl_afc_hz_disp.store((int)lround(g_rtl_afc_hz), std::memory_order_relaxed);
+						}
+					}
+				}
+				g_rtl_afc_cr_sum = 0.0;
+				g_rtl_afc_cj_sum = 0.0;
+				g_rtl_afc_p_sum = 0.0;
+				g_rtl_afc_p2_sum = 0.0;
+				g_rtl_afc_n = 0;
+			}
+		}
 	}
 	d->mode_demod(d);  /* lowpassed -> result */
 	if (d->mode_demod == &raw_demod) {
@@ -814,6 +1128,10 @@ static void *controller_thread_fn(void *arg)
 		s->freq_now = (s->freq_now + 1) % s->freq_len;
 		optimal_settings(s->freqs[s->freq_now], demod.rate_in);
 		rtlsdr_or_tcp_set_center_freq(dongle.dev, dongle.freq);
+		if (s->freqs[s->freq_now] > 0) {
+			g_rtl_afc_target_freq.store((uint32_t)s->freqs[s->freq_now], std::memory_order_release);
+		}
+		g_rtl_afc_clear_acc.store(1, std::memory_order_release);
 		dongle.mute = BUFFER_DUMP;
 	}
 	return 0;
@@ -1019,6 +1337,10 @@ static void *socket_thread_fn(void *arg) {
 			dongle.freq = new_freq;
 			optimal_settings(new_freq, demod.rate_in);
 			rtlsdr_or_tcp_set_center_freq(dongle.dev, dongle.freq);
+			if (new_freq > 0) {
+				g_rtl_afc_target_freq.store((uint32_t)new_freq, std::memory_order_release);
+			}
+			g_rtl_afc_clear_acc.store(1, std::memory_order_release);
 			fprintf (stderr, "\nTuning to: %d [Hz] \n", new_freq);
 		}
 
@@ -1030,14 +1352,30 @@ static void *socket_thread_fn(void *arg) {
 }
 //UDP stuff end
 
+static int g_spyserver_active = 0;
+
 void rtlsdr_sighandler()
 {
+	if (g_spyserver_active) {
+		spyserver_sighandler();
+		return;
+	}
 	fprintf (stderr, "Signal caught, exiting!\n");
 	rtlsdr_or_tcp_cancel_async(dongle.dev);
 }
 
 void open_rtlsdr_stream(dsd_opts *opts)
 {
+	if (opts->spyserver_enabled == 1) {
+		g_spyserver_active = 1;
+		spyserver_open_stream(opts);
+		return;
+	}
+	g_spyserver_active = 0;
+	g_rtl_afc_cache_enabled.store((opts != NULL && opts->analog_only == 1) ? 0 : 1, std::memory_order_release);
+	g_rtl_afc_reset.store(1, std::memory_order_release);
+	g_rtl_afc_hz_disp.store(0, std::memory_order_relaxed);
+	g_rtl_afc_target_freq.store(opts->rtlsdr_center_freq, std::memory_order_release);
   int r;
 	rtl_bandwidth =  opts->rtl_bandwidth * 1000; //reverted back to straight value
 	bandwidth_multiplier = (bandwidth_divisor / rtl_bandwidth);
@@ -1133,6 +1471,11 @@ void open_rtlsdr_stream(dsd_opts *opts)
 
 void cleanup_rtlsdr_stream()
 {
+	if (g_spyserver_active) {
+		spyserver_cleanup_stream();
+		g_spyserver_active = 0;
+		return;
+	}
 	fprintf (stderr, "cleaning up...\n");
   rtlsdr_or_tcp_cancel_async(dongle.dev);
   pthread_join(dongle.thread, NULL);
@@ -1166,6 +1509,9 @@ void cleanup_rtlsdr_stream()
 //find way to modify this function to allow hopping (tuning) while squelched and send 0 sample?
 int get_rtlsdr_sample(int16_t *sample, dsd_opts * opts, dsd_state * state)
 {
+	if (g_spyserver_active) {
+		return spyserver_get_sample(sample, opts, state);
+	}
 	UNUSED(state);
 
 	//if PPM Error is Manually Changed, Change it here now
@@ -1181,6 +1527,8 @@ int get_rtlsdr_sample(int16_t *sample, dsd_opts * opts, dsd_state * state)
 				fprintf (stderr, " Retry Gain.");
 			else break;
 		}
+		g_rtl_afc_reset.store(1, std::memory_order_release);
+		g_rtl_afc_hz_disp.store(0, std::memory_order_relaxed);
 	}
 
 	//if Gain or AGC Value is Manually Changed, Change it here now
@@ -1244,6 +1592,12 @@ int get_rtlsdr_sample(int16_t *sample, dsd_opts * opts, dsd_state * state)
 //function may lag since it isn't running as its own thread
 void rtl_dev_tune(dsd_opts * opts, long int frequency)
 {
+	if (g_spyserver_active) {
+		spyserver_tune(opts, frequency);
+		return;
+	}
+	trunk_update_filter_for_freq(frequency);
+	g_rtl_afc_cache_enabled.store((opts != NULL && opts->analog_only == 1) ? 0 : 1, std::memory_order_release);
 
 	if (opts->payload == 1)
 		fprintf (stderr, "\nTuning to %lu Hz.", frequency);
@@ -1262,6 +1616,10 @@ void rtl_dev_tune(dsd_opts * opts, long int frequency)
 		else break;
 	}
 
+	if (frequency > 0) {
+		g_rtl_afc_target_freq.store((uint32_t)frequency, std::memory_order_release);
+	}
+	g_rtl_afc_clear_acc.store(1, std::memory_order_release);
 	pthread_rwlock_wrlock(&output.rw); //prevent possible segfault when cleaning the queue
 	rtl_clean_queue();
 	pthread_rwlock_unlock(&output.rw); //resume
@@ -1272,6 +1630,9 @@ static long int prev_rms = 0;
 
 long int rtl_return_rms()
 {
+	if (g_spyserver_active) {
+		return spyserver_return_rms();
+	}
 
 	long int sr = rms(demod.lowpassed, 512, 1); //change 512 to 160 if using too much CPU
 
@@ -1285,7 +1646,54 @@ long int rtl_return_rms()
 //simple function to clear the rtl sample queue when tuning and during other events (ncurses menu open/close)
 void rtl_clean_queue()
 {
+	if (g_spyserver_active) {
+		spyserver_clean_queue();
+		return;
+	}
 	//insert method to clear the entire queue to prevent sample 'lag'
 	std::queue<int16_t> empty; //create an empty queue
 	std::swap( output.queue, empty ); //swap in empty queue to effectively zero out current queue
+}
+
+int rtl_get_afc_enabled(void)
+{
+	if (g_spyserver_active) {
+		return spyserver_get_afc_enabled();
+	}
+	return g_rtl_afc_enabled.load(std::memory_order_acquire);
+}
+
+void rtl_set_afc_enabled(int enabled)
+{
+	if (g_spyserver_active) {
+		spyserver_set_afc_enabled(enabled);
+		return;
+	}
+	int en = enabled ? 1 : 0;
+	g_rtl_afc_enabled.store(en, std::memory_order_release);
+	if (!en) {
+		g_rtl_afc_reset.store(1, std::memory_order_release);
+		g_rtl_afc_hz_disp.store(0, std::memory_order_relaxed);
+	}
+}
+
+void rtl_reset_afc(void)
+{
+	if (g_spyserver_active) {
+		spyserver_reset_afc();
+		return;
+	}
+	g_rtl_afc_reset.store(1, std::memory_order_release);
+	g_rtl_afc_hz_disp.store(0, std::memory_order_relaxed);
+}
+
+int rtl_get_afc_hz(void)
+{
+	if (g_spyserver_active) {
+		return spyserver_get_afc_hz();
+	}
+	if (!g_rtl_afc_enabled.load(std::memory_order_acquire)) {
+		return 0;
+	}
+	return g_rtl_afc_hz_disp.load(std::memory_order_relaxed);
 }

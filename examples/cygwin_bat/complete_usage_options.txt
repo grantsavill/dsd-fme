@@ -13,6 +13,8 @@ Display Options:
 
 Device Options:
   -O            List All Pulse Audio Input Sources and Output Sinks (devices).
+  AMBE_PORT     Env var to select AMBE3003 serial port (e.g. COM4,
+                /dev/ttyUSB0, or 'none' to disable auto-detection; 'x' toggles in -N).
 
 Input/Output options:
   -i <device>   Audio input device (default is pulse)
@@ -22,6 +24,7 @@ Input/Output options:
                 rtl for rtl dongle (Default Values -- see below)
                 rtl:dev:freq:gain:ppm:bw:sq:vol for rtl dongle (see below)
                 rtltcp:host:port:freq:gain:ppm:bw:sq:vol for rtl dongle on an rtl_tcp server (see below)
+                spyserver:host:port:freq:gain:bw:sq:vol for SpyServer IQ input (see below)
                 tcp for tcp client SDR++/GNURadio Companion/Other (Port 7355)
                 tcp:192.168.7.5:7355 for custom address and port 
                 filename.bin for OP25/FME capture bin files
@@ -73,7 +76,7 @@ RTL-SDR options:
   freq <num>    RTL-SDR Frequency (851800000 or 851.8M) 
   gain <num>    RTL-SDR Device Gain (0-49)(default = 0; Hardware AGC recommended)
   ppm  <num>    RTL-SDR PPM Error (default = 0)
-  bw   <num>    RTL-SDR Bandwidth kHz (default = 12)(4, 6, 8, 12, 16, 24)  
+  bw   <num>    RTL-SDR Bandwidth kHz (default = 6 NXDN48/dPMR, 8 DMR, 24 TETRA/EDACS, 12 others)(4, 6, 8, 12, 16, 24)
   sq   <num>    RTL-SDR Squelch Level vs RMS Value (Optional)
   vol  <num>    RTL-SDR Sample 'Volume' Multiplier (default = 2)(1,2,3)
  Example: dsd-fme -fs -i rtl -C cap_plus_channel.csv -T
@@ -83,20 +86,29 @@ RTL-SDR options:
   port <num>    rtl_tcp Server Port (default = 1234)
   freq, gain, ppm, bw, sq, vol as above
  Example: dsd-fme -fs -i rtltcp:192.168.1.10:1234:450M:26:-2:8 -C connect_plus_chan.csv -T
+ Usage: spyserver:host:port:freq:gain:bw:sq:vol
+  host <name>   SpyServer Hostname or IP Address (default = localhost)
+  port <num>    SpyServer Port (default = 5555)
+  freq <num>    Frequency in Hz or M shorthand (optional; omit to keep server freq or use -C CSV)
+  gain <num>    SpyServer RF gain index (optional; omit or -1 to keep server gain)
+  bw   <num>    Channel filter BW in kHz (e.g. 8) or Hz (e.g. 8000) (default = 6/8/12/24k by mode)
+  sq   <num>    RMS squelch level (default = 0)
+  vol  <num>    Sample multiplier (default = 2)
+ Example: dsd-fme -fs -i spyserver:192.168.1.10:5555 -C cap_plus_channel.csv -T
 
 Decoder options:
   -fa           Auto Detection
   -fA           Passive Analog Audio Monitor
   -ft           TDMA Trunking P25p1 Control and Voice, P25p2 Trunked Channels, and DMR
-  -fs           DMR TDMA BS and MS Simplex
-  -f1           Decode only P25 Phase 1
-  -f2           Decode only P25 Phase 2 (6000 sps) **
+  -fs           DMR TDMA BS and MS Simplex (optional CC filter: -fs0 to -fs15)
+  -f1           Decode only P25 Phase 1 (optional NAC filter: -f1000 to -f1FFF)
+  -f2           Decode only P25 Phase 2 (6000 sps) ** (optional NAC filter: -f2000 to -f2FFF)
   -fd           Decode only DSTAR
   -fx           Decode only X2-TDMA
   -fy           Decode only YSF
   -fz             Decode only M17*
-  -fi             Decode only NXDN48* (6.25 kHz) / IDAS*
-  -fn             Decode only NXDN96* (12.5 kHz)
+  -fi             Decode only NXDN48* (6.25 kHz) / IDAS* (optional RAN filter: -fi0 to -fi63)
+  -fn             Decode only NXDN96* (12.5 kHz) (optional RAN filter: -fn0 to -fn63)
   -fp             Decode only ProVoice*
   -fh             Decode only EDACS Standard/ProVoice*
   -fH             Decode only EDACS Standard/ProVoice with ESK 0xA0*
@@ -105,6 +117,8 @@ Decoder options:
   -fe             Decode only EDACS EA/ProVoice*
   -fE             Decode only EDACS EA/ProVoice with ESK 0xA0*
   -fm             Decode only dPMR*
+  -fT             Decode only TETRA* (optional CC filter: -fT0 to -fT63)
+  -fP             Decode only APRS / AX.25 Packet (1200-baud Bell 202 AFSK / 9600-baud FSK)*
   -l            Disable DMR, dPMR, NXDN, M17 input filtering
   -xx           Expect non-inverted X2-TDMA signal
   -xr           Expect inverted DMR signal
@@ -120,8 +134,8 @@ Advanced Decoder options:
   -_ <dec>      Manually Set NXDN PN95 Dibit Scrambler Seed (1-511)
                  (-* 261)
   -D <dec>      Manually Set TIII DMR Location Area n bit len (0-10)(10 max)
-                 (Value defaults to max n bit value for site model size)
-                 (Setting 0 will show full Site ID, no area/subarea)
+                 (Defaults to Auto: 0 for CapMax, else inferred from sites/roams)
+                 (Setting 0 shows full Site ID, no area/subarea; 'n' cycles in -N)
 
   -ma           Auto-select modulation optimizations
   -mc           Use only C4FM modulation optimizations (default)
@@ -155,6 +169,11 @@ Advanced Decoder options:
   -H <hex>      Manually Enter Hytera OTA Encryption 32 Char Hex Key (see example below)
                  -H O:0:0 Skip Encrypted Signalling, force pseudo call info, and check DMRA EP Late Entry IV.
                  -H O:128:17bfe59b29a06136fb7d3811fd1a4904 for 128-bit RC4 OTA Key Setup
+
+  -H <hex>      Manually Enter TETRA TEA1 (20 Char) or TEA2/TEA3/TEA4 (32 Char) Hex Key (see example below)
+                 Encapulate in Single Quotation Marks; Space every 16 chars (or contiguous hex string).
+                 -H '0123456789ABCDEF 0123' 
+                 -H '736B9A9C5645288B 243AD5CB8701EF8A' 
 
   -R <dec>      Manually Enter dPMR or NXDN EHR Scrambler Key Value (Decimal Value)
                  
@@ -234,14 +253,19 @@ Advanced Decoder options:
                   Note: Disable this if false positives on Voice ENC occur. 
 
  Trunking Options:
-  -C <file>     Import Channel to Frequency Map (channum, freq) from csv file. (Capital C)                   
-                 (See channel_map.csv for example)
+  -C <file>     Import Channel to Frequency Map (channum, freq[, cc/ran/nac]) from csv file. (Capital C)                   
+                 (See channel_map.csv / capacity_plus_chan.csv for examples)
   -G <file>     Import Group List Allow/Block and Label from csv file.
                  (See group.csv for example)
   -B <file>     Import P25 Bandplan from csv file.
                  (See p25_bandplan.csv for example)
-  -T            Enable Trunking Features (NXDN/P25/EDACS/DMR) with RIGCTL/TCP or RTL Input
-  -Y            Enable Scanning Mode with RIGCTL/TCP or RTL Input 
+  -T            Enable Trunking Features (NXDN/P25/EDACS/DMR) with RIGCTL/TCP, RTL, or SpyServer Input
+  --lcn-finder  Enable DMR LCN/LSN Finder Mode (TIII/CapMax, Cap+ & XPT) using -C <file.csv>
+                 (Unknown channels in CSV use 0 or blank, e.g. 0,139856250 or ,139856250)
+  --lcn-finder-reset  Enable LCN Finder, clear existing channel numbers, and re-verify all freqs
+  --cc-scan     Passive Multi-Site DMR TIII/CapMax Control Channel Survey using -C <file.csv>
+  --mpt-id      Format DMR IDs <= 0xFFFFF as ETSI/MPT1327 Prefix-Ident (e.g. 36-6009)
+  -Y            Enable Scanning Mode with RIGCTL/TCP, RTL, or SpyServer Input 
                  Experimental -- Can only scan for sync with enabled decoders, don't mix NXDN and DMR/P25!
                  This is not a Trunking Feature, just scans through conventional frequencies fast!
   -W            Use Imported Group List as a Trunking Allow/White List -- Only Tune with Mode A
@@ -255,3 +279,4 @@ Advanced Decoder options:
 
  Trunking Example TCP: dsd-fme -fs -i tcp -U 4532 -T -C dmr_t3_chan.csv -G group.csv -N 2> log.txt
  Trunking Example RTL: dsd-fme -fs -i rtl:0:450M:26:-2:8 -T -C connect_plus_chan.csv -G group.csv -N 2> log.txt
+ Trunking Example SpyServer: dsd-fme -fs -i spyserver:192.168.1.10 -T -C capacity_plus_chan.csv -G group.csv -N 2> log.txt

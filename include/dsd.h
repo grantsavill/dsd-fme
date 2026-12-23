@@ -19,14 +19,19 @@
 
 //ANSII Color Characters in Terminal -- Disable by using cmake -DCOLORSLOGS=OFF ..
 #ifdef PRETTY_COLORS_LOGS
-#define KNRM  "\x1B[0m"
-#define KRED  "\x1B[31m"
-#define KGRN  "\x1B[32m"
-#define KYEL  "\x1B[33m"
-#define KBLU  "\x1B[34m"
-#define KMAG  "\x1B[35m"
-#define KCYN  "\x1B[36m"
-#define KWHT  "\x1B[37m"
+#ifdef __cplusplus
+extern "C" int dsd_log_colors_enabled;
+#else
+extern int dsd_log_colors_enabled;
+#endif
+#define KNRM  (dsd_log_colors_enabled ? "\x1B[0m"  : "")
+#define KRED  (dsd_log_colors_enabled ? "\x1B[31m" : "")
+#define KGRN  (dsd_log_colors_enabled ? "\x1B[32m" : "")
+#define KYEL  (dsd_log_colors_enabled ? "\x1B[33m" : "")
+#define KBLU  (dsd_log_colors_enabled ? "\x1B[34m" : "")
+#define KMAG  (dsd_log_colors_enabled ? "\x1B[35m" : "")
+#define KCYN  (dsd_log_colors_enabled ? "\x1B[36m" : "")
+#define KWHT  (dsd_log_colors_enabled ? "\x1B[37m" : "")
 #else
 #define KNRM  ""
 #define KRED  ""
@@ -61,6 +66,7 @@ typedef struct {
   unsigned ran, ran_valid, parts, age;
 } nxdn_efr_state;
 #endif
+#include "ambe_hw.h"
 #include <sndfile.h>
 
 #include "p25p1_heuristics.h"
@@ -382,6 +388,12 @@ typedef struct
   int rtltcp_enabled;
   char rtltcp_hostname[1024];
   int rtltcp_portno;
+  int spyserver_enabled;
+  char spyserver_hostname[1024];
+  int spyserver_portno;
+  int spyserver_bw_hz;
+  uint32_t spyserver_center_freq;
+  uint32_t spyserver_csv_span_hz;
   int monitor_input_audio;
   int analog_only;
   int pulse_raw_rate_in;
@@ -424,6 +436,9 @@ typedef struct
   short int aggressive_framesync;
 
   int frame_m17;
+  int frame_tetra;
+  int inverted_tetra;
+  int frame_aprs;
 
   FILE *symbolfile;
   int call_alert;
@@ -456,6 +471,10 @@ typedef struct
   float trunk_hangtime; //hangtime in seconds before tuning back to CC
 
   int scanner_mode; //experimental -- use the channel map as a conventional scanner, quicker tuning, but no CC
+  uint8_t dmr_lcn_finder; //enable DMR LCN/LSN Finder mode (TIII/CapMax, Cap+ & XPT)
+  uint8_t dmr_lcn_finder_reset; //reset/rescan flag for --lcn-finder-reset
+  uint8_t dmr_cc_scan; //passive multi-CC DMR TIII/CapMax network survey mode
+  uint8_t dmr_mpt_id; //format DMR IDs <= 0xFFFFF as ETSI/MPT1327 Prefix-Ident (ID>>13)-(ID&0x1FFF)
 
   //csv import filenames
   char group_in_file[1024];
@@ -477,6 +496,18 @@ typedef struct
 
   //DMR Late Entry
   uint8_t dmr_le; //user option to turn on or turn off late entry for enc identifiers
+
+  //DMR Color Code Filter (-1 = disabled / allow all 0-15; 0..15 = only allow matching CC)
+  int dmr_cc_filter;
+
+  //NXDN RAN Filter (-1 = disabled / allow all 0-63; 0..63 = only allow matching RAN/Area)
+  int nxdn_ran_filter;
+
+  //P25 NAC Filter (-1 = disabled / allow all 0x000-0xFFF; 0..0xFFF = only allow matching NAC)
+  int p25_nac_filter;
+
+  //TETRA Colour Code Filter (-1 = disabled / allow all 0-63; 0..63 = only allow matching CC)
+  int tetra_cc_filter;
 
   //Trunking - Use Group List as Allow List
   uint8_t trunk_use_allow_list;
@@ -518,6 +549,15 @@ typedef struct
 
 } dsd_opts;
 
+#define DMR_EGPS_QUEUE_MAX 32
+typedef struct
+{
+  uint16_t rid;
+  uint8_t  win;
+  uint8_t  cyc;
+  time_t   added_time;
+} dmr_egps_grant_t;
+
 typedef struct
 {
   int *dibit_buf;
@@ -540,6 +580,11 @@ typedef struct
   //analog/raw signal audio buffers
   short analog_out[960];
   int analog_sample_counter;
+  int analog_active;
+  int analog_peak;
+  int analog_tone_type; //0 = none/CSQ, 1 = CTCSS, 2 = DCS Normal, 3 = DCS Inverted
+  float analog_ctcss_hz;
+  int analog_dcs_code;
   //new stereo float sample storage
   float f_l[160]; //single sample left
   float f_r[160]; //single sample right
@@ -689,6 +734,23 @@ typedef struct
 
   unsigned int dmr_color_code;
   unsigned int dmr_t3_syscode;
+  uint16_t dmr_t3_net_key;
+  uint8_t  dmr_t3_seen_count;
+  uint8_t  dmr_t3_auto_n;
+  uint16_t dmr_t3_seen_sites[64];
+  uint8_t  dmr_neighbor_count;
+  uint16_t dmr_neighbors[32];
+  uint8_t  dmr_t3_aloha_valid;
+  uint16_t dmr_t3_aloha_syscode;
+  uint8_t  dmr_t3_aloha_ver;
+  uint8_t  dmr_t3_aloha_active;
+  uint8_t  dmr_t3_aloha_reg;
+  uint8_t  dmr_t3_aloha_sync;
+  uint8_t  dmr_t3_aloha_offset;
+  uint8_t  dmr_t3_aloha_par[2];
+  uint8_t  dmr_t3_aloha_mask[2];
+  time_t   dmr_t3_aloha_slot_time[2];
+  time_t   dmr_preamble_time[2];
   unsigned int nxdn_last_ran;
   unsigned int nxdn_last_rid;
   unsigned int nxdn_last_tg;
@@ -706,6 +768,9 @@ typedef struct
 
   unsigned int color_code;
   unsigned int color_code_ok;
+  uint8_t dmr_unconfirmed_sync;
+  time_t dmr_unconfirmed_cc_sync_time;
+  time_t dmr_unconfirmed_vc_sync_time;
   unsigned int PI;
   unsigned int PI_ok;
   unsigned int LCSS;
@@ -718,11 +783,14 @@ typedef struct
   unsigned int dmr_fidR;
   unsigned int dmr_soR;
   unsigned int dmr_flcoR;
+  uint32_t dmr_bcast_tg[2];
+  uint8_t  dmr_hangtime[2];
 
   char slot1light[8];
   char slot2light[8];
   int directmode;
   int dmr_dm_ts; //direct mode timeslot taken from the DM sync pattern (1 or 2), 0 when not in direct mode
+  uint8_t dmr_ct_csbk; //set during dmr_cspdu() when a Channel Timing CSBK (CT_CSBK) is decoded
 
   int dmr_stereo_payload[144];    //load up 144 dibit buffer for every single DMR TDMA frame
   int data_header_blocks[2];      //collect number of blocks to follow from data header per slot
@@ -738,6 +806,7 @@ typedef struct
   uint8_t data_block_poc[2];            //padding octets in the header (needed for Data PDU Decryption)
   uint16_t data_byte_ctr[2];            //number of bytes acculumated
   uint8_t data_ks_start[2];             //where the start of the keystream should be applied to PDU data
+  uint8_t dmr_pdu_crc_err[2];           //1 when assembled DMR data PDU failed CRC32 or confirmed-block CRC9
   uint8_t dmr_pdu_sf[2][24*128];        //unified pdu 'superframe' //[slot][byte] -- increased capacity to 127(+1) full rate blocks
   uint8_t cap_plus_csbk_bits[2][12*8*8]; //CSBK Cap+ FL initial and appended block bit storage, by slot
   uint8_t cap_plus_block_num[2];         //received block number storage -- per timeslot
@@ -752,11 +821,41 @@ typedef struct
   uint8_t dmr_alias_block_len[2]; //per slot
   uint8_t dmr_alias_char_size[2]; //per slot
   char dmr_alias_block_segment[2][4][7][16]; //2 slots, by 4 blocks, by up to 7 alias bytes that are up to 16-bit chars
+  //dedicated DMR TA storage (kept separate from dmr_pdu_sf so data/CACH error resets don't wipe it)
+  uint8_t dmr_alias_hdr_bits[2][49];    //alias bits carried in the TA header (49 for ISO7, 48 otherwise)
+  uint8_t dmr_alias_blk_bits[2][3][56]; //alias bits carried in TA blocks 1-3
+  uint8_t dmr_alias_hdr_ok[2];          //TA header received for current talker
+  uint8_t dmr_alias_blk_ok[2];          //bitmask of TA blocks received for current talker (may arrive before header)
+  uint32_t dmr_alias_src[2];            //source id the stored TA pieces belong to
+  //dedicated P25 TA storage (kept separate from dmr_pdu_sf)
+  uint8_t p25_apx_bits[2][24*128];      //APX P1/P2 assembled header + blocks bit buffer
+  uint8_t p25_apx_hdr_ok[2];            //APX TA header received
+  uint8_t p25_apx_ta_len[2];            //APX TA block count from header
+  uint8_t p25_apx_sn[2];                //APX TA sequence number
+  uint32_t p25_apx_blk_ok[2];           //bitmask of APX TA blocks 1..31 received
+  uint8_t p25_l3h_bytes[2][32];         //L3Harris P1 assembled alias bytes
+  uint8_t p25_l3h_blk_ok[2];            //bitmask of L3Harris P1 blocks 0..3 received
   char dmr_embedded_gps[2][600]; //2 slots by 99 char string for string embedded gps
   char dmr_lrrp_gps[2][600]; //2 slots by 99 char string for string lrrp gps
+  char dmr_last_gps_s[2][128]; //compact GPS fix summary staged for event history
   char dmr_site_parms[200]; //string for site/net info depending on type of DMR system (TIII or Con+)
   char call_string[2][200]; //string for call information
   char active_channel[31][200]; //string for storing and displaying active trunking channels
+  uint16_t dmr_t3_active_chan[31]; //TIII channel key per active_channel entry (0 = unused)
+  uint8_t  dmr_t3_active_slot[31]; //TIII TDMA slot (0 or 1) per active_channel entry
+  time_t   dmr_t3_active_time[31]; //TIII last grant/refresh timestamp per active_channel entry
+  uint32_t dmr_cap_known_lsn_mask; //Cap+ discovered LSN bitmask (bits 1..16)
+  uint16_t dmr_t3_known_chans[31]; //TIII discovered LPCNs (sorted ascending, 0 = unused)
+  int      dmr_t3_known_chan_count;
+  //Motorola Enhanced GPS / Data Revert window & reservation queue
+  time_t   dmr_egps_time;
+  time_t   dmr_egps_clock_time;
+  uint8_t  dmr_egps_win;
+  uint8_t  dmr_egps_cyc;
+  uint16_t dmr_egps_cycle_len;
+  uint16_t dmr_egps_max_win;
+  dmr_egps_grant_t dmr_egps_queue[DMR_EGPS_QUEUE_MAX];
+  int      dmr_egps_queue_count;
 
   //Generic Talker Alias String
   char generic_talker_alias[2][500];
@@ -848,6 +947,7 @@ typedef struct
 
   //dmr trunking stuff
   int dmr_rest_channel;
+  int dmr_xpt_free_lcn;
   int dmr_mfid; //just when 'fid' is used as a manufacturer ID and not a feature set id
   int dmr_vc_lcn;
   int dmr_vc_lsn;
@@ -914,6 +1014,10 @@ typedef struct
 #ifdef NXDN96_EFR
   nxdn_efr_state efr_rx;
 #endif
+  uint8_t nxdn_alias_buf[96];           //dedicated NXDN TA assembly buffer
+  uint16_t nxdn_alias_blk_ok;           //bitmask of NXDN TA blocks/segments received
+  uint8_t nxdn_alias_total;             //expected total NXDN TA blocks/segments
+  uint32_t nxdn_alias_src;              //source id the stored NXDN TA pieces belong to
   uint16_t nxdn_pn95_seed;
 
   //site/srv/cch info
@@ -946,6 +1050,8 @@ typedef struct
   unsigned long long int ras_effective_key;
   int ras_permutation_order[104];
   uint8_t dmr_is_ras; //indicate a partial or complete RAS enabled system
+  uint8_t ras_key_is_auto; //1 if ras_effective_key was auto-set by capmax_ras_check()
+  uint8_t dmr_ras_status; //0 = unverified/no key, 1 = key verified (RAS Okay), 2 = key failed (RAS Fail)
 
   //Hytera OTA Key Variables
   // #define DEBUG_HOTA
@@ -1052,6 +1158,121 @@ typedef struct
   uint8_t static_ks_bits[2][882];
   int static_ks_counter[2];
 
+  //TETRA Mode state
+  uint8_t tetra_mode; /* 0 = TMO Downlink, 1 = DMO, 2 = TMO Uplink */
+  uint8_t tetra_dmo_comm_type; /* 0 = Direct MS-MS, 1 = DM-REP, 2 = DM-GATE, 3 = DM-REP/GATE */
+  uint8_t tetra_sps_phase;
+  uint8_t tetra_burst_type;
+  uint16_t tetra_mcc;
+  uint16_t tetra_mnc;
+  uint8_t tetra_colour_code;
+  uint32_t tetra_scramb_init;
+  uint8_t tetra_scramb_valid;
+  uint8_t tetra_dl_usage;
+  uint8_t tetra_ul_usage;
+  uint8_t tetra_slot;
+  uint8_t tetra_frame;
+  uint8_t tetra_multiframe;
+  uint16_t tetra_hyperframe;
+  uint16_t tetra_la;
+  uint16_t tetra_main_carrier;
+  uint8_t tetra_freq_band;
+  uint8_t tetra_offset_idx;
+  uint8_t tetra_duplex_spacing;
+  double tetra_dl_freq_mhz;
+  uint32_t tetra_last_tg;
+  uint32_t tetra_last_src;
+  uint16_t tetra_call_id;
+  uint16_t tetra_carrier;
+  uint8_t tetra_ts_mask;
+  uint8_t tetra_enc;
+  uint8_t tetra_enc_alg;
+  uint8_t tetra_aie_enc;
+  uint8_t tetra_sec_class;
+  uint8_t tetra_matched_key[16];
+  uint8_t tetra_matched_key_len;
+  uint8_t tetra_matched_alg;
+  char tetra_matched_key_str[40];
+  uint8_t tetra_nc_count;
+  uint16_t tetra_nc_carriers[16];
+  double tetra_nc_freqs[16];
+  uint32_t tetra_ev_ssi_cache[16];
+  time_t tetra_ev_time_cache[16];
+  uint8_t tetra_ev_cache_idx;
+  uint16_t tetra_status_code;
+  char tetra_call_type[64];
+  char tetra_pdu_str[128];
+  char tetra_sds_str[256];
+  char tetra_lip_str[256];
+  char tetra_country_str[64];
+  uint8_t tetra_mac_frag_buf[4096];
+  uint16_t tetra_mac_frag_len;
+  uint8_t tetra_mac_frag_active;
+  uint8_t tetra_mac_frag_enc;
+  uint32_t tetra_mac_frag_ssi;
+  int16_t tetra_raw_hist[4];
+  int16_t tetra_sub_buf[8192];
+  uint32_t tetra_sub_write_idx;
+  uint32_t tetra_sub_read_idx;
+  uint32_t tetra_prev_sub_read_idx;
+  uint32_t tetra_sync_sub_idx;
+  uint32_t tetra_last_sync_sub;
+  int32_t tetra_sym_ring[1024];
+  uint32_t tetra_sym_count;
+  uint32_t tetra_bin_write_count;
+  uint32_t tetra_sync_sym_count;
+  uint32_t tetra_last_sync_sym;
+  uint8_t tetra_tdma_locked;
+  uint8_t tetra_bit_swap;
+  float tetra_center;
+  float tetra_step_level;
+  uint8_t tetra_bsch_tn;
+  uint8_t tetra_bsch_fn;
+  uint8_t tetra_bsch_mn;
+  int16_t tetra_cod_batch[6 * 690];
+  uint8_t tetra_cod_batch_count;
+  int16_t tetra_serial_hist[20 * 138];
+  uint8_t tetra_serial_hist_frames;
+  time_t tetra_last_voice_time;
+  uint8_t tetra_voice_slot;
+  uint8_t tetra_voice_usage;
+  uint32_t tetra_voice_last_sym;
+  uint8_t tetra_ts_usage[4];
+  uint32_t tetra_ts_tg[4];
+  uint32_t tetra_ts_src[4];
+  uint16_t tetra_ts_call_id[4];
+  char tetra_ts_type[4][64];
+  uint32_t tetra_ts_last_sym[4];
+  uint8_t tetra_ts_cand_usage[4];
+  uint8_t tetra_ts_cand_count[4];
+  uint32_t tetra_ts_cand_sym[4];
+  uint8_t tetra_ts_idle_count[4];
+  uint8_t tetra_ts_logged[4];
+  uint32_t tetra_usage_ssi[64];
+
+  //APRS / AX.25 Mode state
+  int aprs_frame_ready;
+  uint32_t aprs_pkt_count;
+  uint32_t aprs_src_id;
+  time_t aprs_last_pkt_time;
+  char aprs_src[16];
+  char aprs_dst[16];
+  char aprs_path[96];
+  char aprs_type[32];
+  char aprs_symbol[4];
+  char aprs_symbol_desc[48];
+  double aprs_lat;
+  double aprs_lon;
+  int aprs_has_pos;
+  double aprs_speed_kmh;
+  int aprs_course;
+  double aprs_altitude_m;
+  int aprs_has_alt;
+  char aprs_wx_str[128];
+  char aprs_comment[256];
+  char aprs_tnc2[320];
+  int aprs_baud;
+  int aprs_peak;
 } dsd_state;
 
 /*
@@ -1157,6 +1378,8 @@ typedef struct
  */
 
 void processdPMRvoice (dsd_opts * opts, dsd_state * state);
+void processTetra (dsd_opts * opts, dsd_state * state);
+int tetra_check_sync (dsd_opts * opts, dsd_state * state);
 void processAudio (dsd_opts * opts, dsd_state * state);
 void processAudioR (dsd_opts * opts, dsd_state * state);
 void openPulseInput (dsd_opts * opts);
@@ -1241,6 +1464,16 @@ void closeWavOutFileRaw (dsd_opts * opts, dsd_state * state);
 void printFrameInfo (dsd_opts * opts, dsd_state * state);
 void processFrame (dsd_opts * opts, dsd_state * state);
 void printFrameSync (dsd_opts * opts, dsd_state * state, char *frametype, int offset, char *modulation);
+void scanner_reset_logged_freq(void);
+void scanner_log_active_freq(dsd_opts * opts, dsd_state * state);
+void scanner_reset_state(void);
+void scanner_mark_activity(const dsd_opts * opts, const dsd_state * state);
+void scanner_mark_analog_activity(const dsd_opts * opts, const dsd_state * state);
+void analog_subaudible_reset(dsd_state * state);
+void analog_subaudible_process(dsd_opts * opts, dsd_state * state, const short * samples_48k, int len, int squelch_open);
+void analog_voice_filter(const dsd_opts * opts, const dsd_state * state, short * samples_48k, int len);
+int  scanner_should_hop(const dsd_opts * opts, const dsd_state * state);
+int  scanner_tick(dsd_opts * opts, dsd_state * state);
 int getFrameSync (dsd_opts * opts, dsd_state * state);
 void noCarrier (dsd_opts * opts, dsd_state * state);
 void initOpts (dsd_opts * opts);
@@ -1284,6 +1517,22 @@ void processM17STR(dsd_opts * opts, dsd_state * state); //M17 (STR)
 void processP2(dsd_opts * opts, dsd_state * state); //P2
 void processTSBK(dsd_opts * opts, dsd_state * state); //P25 Trunking Single Block
 void processMPDU(dsd_opts * opts, dsd_state * state); //P25 Multi Block PDU (SAP 0x61 FMT 0x15 or 0x17 for Trunking Blocks)
+int tetra_prepare_symbol_steps(dsd_opts * opts, dsd_state * state);
+void tetra_push_audio_sample(dsd_opts * opts, dsd_state * state, short sample);
+int tetra_finish_symbol(dsd_opts * opts, dsd_state * state);
+int tetra_check_sync(dsd_opts * opts, dsd_state * state);
+void processTetra(dsd_opts * opts, dsd_state * state);
+void tetra_flush_voice_batch(dsd_opts * opts, dsd_state * state);
+void tetra_release_voice_slot(dsd_opts * opts, dsd_state * state, int flush_pending);
+void tetra_clear_cell_state(dsd_state * state);
+void tetra_reset_state(dsd_state * state);
+const char *tetra_get_tea_name(const dsd_state *state, int is_encrypted);
+int tetra_voice_codec_available(void);
+void aprs_init_state(dsd_state * state);
+void aprs_reset_state(dsd_state * state);
+void aprs_push_audio_sample(dsd_opts * opts, dsd_state * state, short sample);
+int aprs_check_sync(dsd_opts * opts, dsd_state * state);
+void processAPRS(dsd_opts * opts, dsd_state * state);
 short dmr_filter(short sample);
 short nxdn_filter(short sample);
 short dpmr_filter(short sample);
@@ -1304,6 +1553,8 @@ void ncursesOpen (dsd_opts * opts, dsd_state * state);
 void ncursesPrinter (dsd_opts * opts, dsd_state * state);
 void ncursesMenu (dsd_opts * opts, dsd_state * state);
 uint8_t ncurses_input_handler(dsd_opts * opts, dsd_state * state, int c);
+void dsd_toggle_signal_inversion(dsd_opts * opts);
+void dsd_toggle_encrypted_mute(dsd_opts * opts);
 void ncursesClose ();
 
 //NXDN Functions Start Here
@@ -1434,16 +1685,37 @@ void dmr_data_sync (dsd_opts * opts, dsd_state * state);
 void dmr_pi (dsd_opts * opts, dsd_state * state, uint8_t PI_BYTE[], uint32_t CRCCorrect, uint32_t IrrecoverableErrors);
 void dmr_flco (dsd_opts * opts, dsd_state * state, uint8_t lc_bits[], uint32_t CRCCorrect, uint32_t * IrrecoverableErrors, uint8_t type);
 void dmr_cspdu (dsd_opts * opts, dsd_state * state, uint8_t cs_pdu_bits[], uint8_t cs_pdu[], uint32_t CRCCorrect, uint32_t IrrecoverableErrors);
+void dmr_active_channel_clear (dsd_state * state);
+void dmr_cap_clear_lsn (dsd_state * state, int lsn);
+void dmr_known_channels_clear (dsd_state * state);
+void dmr_cap_record_known_lsn (dsd_state * state, int lsn);
+void dmr_t3_active_expire (const dsd_opts * opts, dsd_state * state, time_t now);
+const char * dmr_format_id (const dsd_opts * opts, uint32_t id, char * buf, size_t buf_sz, int width);
+void dmr_t3_active_refresh (const dsd_opts * opts, dsd_state * state);
+void dmr_event_history_refresh (const dsd_opts * opts, dsd_state * state);
+void dmr_parse_t3_syscode (uint16_t syscode, uint16_t * net_out, uint16_t * site_out,
+                           uint16_t * def_n_out, char * model_str, size_t model_sz);
+void dmr_record_t3_syscode (dsd_state * state, uint16_t syscode, int is_neighbor);
+uint16_t dmr_infer_t3_n (const uint16_t * sites, uint8_t count, uint16_t def_n);
+uint16_t dmr_effective_t3_n (const dsd_opts * opts, const dsd_state * state,
+                             uint16_t syscode, uint16_t def_n, int is_capmax);
+void dmr_refresh_t3_site_parms (dsd_opts * opts, dsd_state * state);
 void dmr_slco (dsd_opts * opts, dsd_state * state, uint8_t slco_bits[]);
 uint8_t dmr_cach (dsd_opts * opts, dsd_state * state, uint8_t cach_bits[25]);
 uint32_t viterbi_r34 (uint8_t * input, uint8_t * output);
 void beeper (dsd_opts * opts, dsd_state * state, int lr, int id, int ad, int len);
 void dmr_gateway_identifier (uint32_t source, uint32_t target); //translate special addresses
+const char * dmr_mfid_name (int mfid);
 
 //Embedded Alias and GPS reports
 void dmr_talker_alias_lc_header (dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t * lc_bits);
 void dmr_talker_alias_lc_blocks (dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t block_num, uint8_t * lc_bits);
 void dmr_talker_alias_lc_decode (dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t block_num, uint8_t char_size, uint16_t end);
+void dmr_talker_alias_reset (dsd_state * state, uint8_t slot);
+void dmr_talker_alias_sync_source (dsd_state * state, uint8_t slot, uint32_t source);
+void p25_talker_alias_reset (dsd_state * state, uint8_t slot);
+void nxdn_talker_alias_reset (dsd_state * state);
+void nxdn_talker_alias_sync_source (dsd_state * state, uint32_t source);
 void apx_embedded_alias_test_phase1 (dsd_opts * opts, dsd_state * state);
 void apx_embedded_alias_header_phase1 (dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t * lc_bits);
 void apx_embedded_alias_header_phase2 (dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t * lc_bits);
@@ -1479,8 +1751,11 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
 void dmr_sd_pdu (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR_PDU);
 void dmr_udp_comp_pdu (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR_PDU);
 void dmr_reset_blocks (dsd_opts * opts, dsd_state * state);
-void dmr_lrrp (dsd_opts * opts, dsd_state * state, uint16_t len, uint32_t source, uint32_t dest, uint8_t * DMR_PDU);
-void dmr_locn (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR_PDU);
+void dmr_flush_slots_before_retune (dsd_opts * opts, dsd_state * state);
+int dmr_lrrp (dsd_opts * opts, dsd_state * state, uint16_t len, uint32_t source, uint32_t dest, uint8_t * DMR_PDU);
+int dmr_ars (dsd_opts * opts, dsd_state * state, uint16_t len, uint32_t source, uint32_t dest, uint8_t * DMR_PDU);
+void dmr_log_hex (const char * label, const uint8_t * buf, size_t len);
+int dmr_locn (dsd_opts * opts, dsd_state * state, uint16_t len, uint8_t * DMR_PDU);
 
 //p25 pdu handling
 uint8_t p25_decrypt_pdu(dsd_opts * opts, dsd_state * state, uint8_t * input, uint8_t alg_id, uint16_t key_id, unsigned long long int mi, int len);
@@ -1511,12 +1786,42 @@ char * getDateN(time_t t);
 char * getDateF(time_t t);
 
 //event history functions
+#define DMR_CC_GRANT_SRC 0x1000000U
 void init_event_history (Event_History_I * event_struct, uint8_t start, uint8_t stop);
 void push_event_history (Event_History_I * event_struct);
 void write_event_to_log_file (dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t swrite, char * event_string);
 void watchdog_event_history (dsd_opts * opts, dsd_state * state, uint8_t slot);
 void watchdog_event_current (dsd_opts * opts, dsd_state * state, uint8_t slot);
 void watchdog_event_datacall (dsd_opts * opts, dsd_state * state, uint32_t src, uint32_t dst, char * data_string, uint8_t slot);
+void dsd_set_call_string (dsd_state * state, uint8_t slot, const char * kind, const char * mod);
+
+// Last Heard session table (dsd_events.c)
+#define LAST_HEARD_MAX 256
+typedef struct {
+  uint32_t target_id;
+  uint32_t last_src;
+  char     tgt_str[32];
+  char     src_str[32];
+  char     alias[48];
+  int8_t   gi;
+  int      systype;
+  uint8_t  is_cap_xpt;
+  uint8_t  is_string;
+  uint8_t  last_slot;
+  uint32_t hits;
+  time_t   last_seen;
+} last_heard_entry_t;
+
+int last_heard_count (void);
+const last_heard_entry_t * last_heard_get (int idx);
+void last_heard_record_call (const dsd_state * state, int systype, uint8_t slot,
+                             uint32_t target_id, uint32_t source_id, int8_t gi,
+                             time_t ev_time, int is_update);
+int last_heard_visible_rows (void);
+void last_heard_set_visible_rows (int rows);
+int ncurses_eh_visible_rows (void);
+int last_heard_get_sort (void);
+void last_heard_cycle_sort (void);
 
 //edacs AFS things
 int isCustomAfsString(dsd_state * state);
@@ -1624,6 +1929,7 @@ void rtl_udp_tune(dsd_opts * opts, dsd_state * state, long int frequency);
 
 long int GetCurrentFreq(int sockfd);
 bool SetFreq(int sockfd, long int freq);
+bool SetFreqNoFilter(int sockfd, long int freq);
 bool SetModulation(int sockfd, int bandwidth);
 //commands below unique to GQRX only, not usable on SDR++
 bool GetSignalLevel(int sockfd, double *dBFS);
@@ -1671,6 +1977,91 @@ int csvChanImport(dsd_opts * opts, dsd_state * state);
 int csvKeyImportDec(dsd_opts * opts, dsd_state * state);
 int csvKeyImportHex(dsd_opts * opts, dsd_state * state);
 int csv_bandplan_import(dsd_opts * opts, dsd_state * state);
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void trunk_init_access_code_lookup(dsd_opts * opts, dsd_state * state);
+void trunk_update_filter_for_freq(long int freq);
+void trunk_check_rigctl_freq(dsd_opts * opts, dsd_state * state);
+int trunk_is_stale_retune_burst(int cc);
+int trunk_is_imported_freq(dsd_state * state, long int freq);
+long int trunk_get_current_freq(dsd_opts * opts, dsd_state * state);
+const char * trunk_get_freq_label(const dsd_state * state, long int freq);
+void trunk_set_cc_freq_if_valid(dsd_opts * opts, dsd_state * state, long int freq);
+int trunk_is_cap_plus_cc_freq(long int freq);
+void trunk_clear_cap_plus_cc_freq(void);
+int trunk_csv_is_cap_plus(const dsd_state * state);
+void cc_hunt_request_wrong_cc_bail(long int freq);
+int trunk_get_t3_cc_lpcn(dsd_state * state);
+int trunk_get_t3_cur_lpcn(dsd_opts * opts, dsd_state * state);
+void trunk_set_t3_cc_lpcn(int lpcn);
+void trunk_set_t3_vc_lpcn(int lpcn);
+int trunk_get_t3_vc_lpcn(void);
+void trunk_set_cap_plus_cur_lsn(int lsn);
+void trunk_reset_dmr_channel_state(void);
+void trunk_get_dmr_channel_str(dsd_opts * opts, dsd_state * state, long int cur_freq, char * buf, size_t buf_sz);
+int trunk_is_dmr_slot_blocked(dsd_opts * opts, dsd_state * state, int slot);
+void trunk_set_chan_access_code(long int chan_num, int cc_val);
+
+//DMR LCN / LSN Finder (Tier III / CapMax & Cap+)
+void dmr_lcn_finder_reset(void);
+void dmr_lcn_finder_set_header(const char * header_line);
+void dmr_lcn_finder_register_csv_row(long int chan_num, long int freq, int cc_val, const char * col3_raw);
+void dmr_lcn_finder_start(dsd_opts * opts, dsd_state * state);
+void dmr_lcn_finder_stop(dsd_opts * opts, dsd_state * state);
+void dmr_lcn_finder_toggle(dsd_opts * opts, dsd_state * state);
+void dmr_lcn_finder_rescan(dsd_opts * opts, dsd_state * state);
+int  dmr_lcn_finder_is_audio_muted(const dsd_opts * opts);
+int  dmr_lcn_finder_blocks_trunking(const dsd_opts * opts);
+int  dmr_lcn_finder_has_unmapped(void);
+int  dmr_lcn_finder_tick(dsd_opts * opts, dsd_state * state);
+void dmr_lcn_finder_on_burst(dsd_opts * opts, dsd_state * state, uint8_t slot, uint8_t burst_type);
+void dmr_lcn_finder_on_t3_syscode(dsd_opts * opts, dsd_state * state, uint16_t syscode);
+void dmr_lcn_finder_on_t3_cc(dsd_opts * opts, dsd_state * state, uint16_t syscode);
+void dmr_lcn_finder_on_t3_grant(dsd_opts * opts, dsd_state * state, uint16_t lpcn, uint8_t slot, uint32_t tg, uint32_t src, uint8_t is_group, uint8_t is_10bit_tg);
+void dmr_lcn_finder_on_t3_chan_freq(dsd_opts * opts, dsd_state * state, uint16_t lpcn, long int freq);
+void dmr_lcn_finder_on_t3_pclear(dsd_opts * opts, dsd_state * state, uint16_t tscc_lpcn, uint8_t slot, uint32_t tg, uint32_t src, uint8_t is_group);
+void dmr_lcn_finder_on_voice_lc(dsd_opts * opts, dsd_state * state, uint8_t slot, uint32_t tg, uint32_t src, uint8_t is_group, uint8_t is_strong_lc, uint8_t is_cap_plus_flco, int rest_lsn);
+void dmr_lcn_finder_on_cap_status(dsd_opts * opts, dsd_state * state, uint8_t rest_lsn, const uint8_t ch[16], const uint16_t g_tg[16], const uint8_t pch[16], const uint16_t p_tg[16]);
+void dmr_lcn_finder_on_cap_rest(dsd_opts * opts, dsd_state * state, int rest_lsn);
+void dmr_lcn_finder_on_xpt_status(dsd_opts * opts, dsd_state * state, uint8_t xpt_seq,
+                                  uint8_t xpt_free, const uint8_t xpt_ch[6], const uint8_t xpt_tg[6]);
+void dmr_lcn_finder_on_xpt_free(dsd_opts * opts, dsd_state * state, int free_lcn);
+void dmr_lcn_finder_on_xpt_call_alert(dsd_opts * opts, dsd_state * state, uint8_t slot,
+                                      uint8_t xpt_int, uint8_t xpt_free, uint8_t xpt_hand,
+                                      uint8_t is_group, uint32_t target, uint32_t source);
+void dmr_lcn_finder_print_status_bar(dsd_opts * opts, dsd_state * state);
+void dmr_lcn_finder_sync_csv_chan(long int freq, int ch);
+
+//DMR Passive Multi-Site Control Channel Survey (--cc-scan)
+void dmr_cc_scan_reset(void);
+void dmr_cc_scan_set_header(const char * header_line);
+void dmr_cc_scan_register_csv_row(long int chan_num, long int freq, const char * col3_raw);
+void dmr_cc_scan_sync_csv_chan(long int freq, int ch1, int ch2, uint8_t is_cap_plus_pair);
+void dmr_cc_scan_start(dsd_opts * opts, dsd_state * state);
+void dmr_cc_scan_stop(dsd_opts * opts, dsd_state * state);
+void dmr_cc_scan_toggle(dsd_opts * opts, dsd_state * state);
+void dmr_cc_scan_rediscover(dsd_opts * opts, dsd_state * state);
+int  dmr_cc_scan_tick(dsd_opts * opts, dsd_state * state);
+void dmr_cc_scan_on_burst(dsd_opts * opts, dsd_state * state);
+void dmr_cc_scan_on_t3_cc(dsd_opts * opts, dsd_state * state, uint16_t syscode, uint8_t is_capmax);
+void dmr_cc_scan_on_t3_cc_lpcn(dsd_opts * opts, dsd_state * state, uint16_t own_sys, uint16_t lpcn, uint8_t confirmed_own);
+void dmr_cc_scan_on_t3_grant(dsd_opts * opts, dsd_state * state, uint16_t lpcn, uint32_t tg);
+void dmr_cc_scan_on_capmax_status(dsd_opts * opts, dsd_state * state, uint8_t is_full);
+void dmr_cc_scan_on_t3_neighbor(dsd_opts * opts, dsd_state * state, uint16_t own_sys, uint16_t nbr_sys, uint16_t nbr_lpcn, uint8_t online);
+void dmr_cc_scan_on_t3_reg_accepted(dsd_opts * opts, dsd_state * state, uint32_t radio_id);
+void dmr_cc_scan_on_mfid(dsd_opts * opts, dsd_state * state, int mfid);
+void dmr_cc_scan_print_status_bar(dsd_opts * opts, dsd_state * state);
+void dmr_cc_scan_print_summary(const dsd_opts * opts);
+uint8_t dmr_cc_scan_net_is_capmax(uint16_t syscode);
+int  dmr_cc_scan_net_mfid(uint16_t syscode);
+uint16_t dmr_cc_scan_net_max_dmrla(uint16_t syscode, uint16_t def_n);
+int  dmr_cc_scan_is_settling(const dsd_opts * opts);
+int  dmr_cc_scan_accept_syscode(const dsd_opts * opts, const dsd_state * state, uint16_t syscode);
+#ifdef __cplusplus
+}
+#endif
 
 //UDP Socket Connect and UDP Socket Blaster (audio output)
 int udp_socket_connect(dsd_opts * opts, dsd_state * state);
@@ -1730,6 +2121,7 @@ uint32_t ras_mac_calculator(dsd_state * state, uint8_t * input, int input_len, i
 void ras_effective_key_creation(dsd_state * state, char * input);
 void ras_permute_order(uint32_t seed, int * order);
 void capmax_ras_check(dsd_state * state, uint8_t * input);
+void ras_clear_auto_key(dsd_state * state);
 
 //Hytera OTA Encryption
 void hytera_ota_keystream_setup(dsd_state * state, char * input);
@@ -1781,6 +2173,37 @@ int rtlsdr_or_tcp_set_offset_tuning(rtlsdr_dev_t *dev, int on);
 int rtlsdr_or_tcp_set_tuner_gain_mode(rtlsdr_dev_t *dev, int manual);
 int rtlsdr_or_tcp_set_tuner_gain(rtlsdr_dev_t *dev, int gain);
 int rtlsdr_or_tcp_set_freq_correction(rtlsdr_dev_t *dev, int ppm);
+int rtl_get_afc_enabled(void);
+void rtl_set_afc_enabled(int enabled);
+void rtl_reset_afc(void);
+int rtl_get_afc_hz(void);
+
+//SpyServer client (spyserver.cpp)
+void spyserver_open_stream(dsd_opts *opts);
+void spyserver_cleanup_stream(void);
+int spyserver_get_sample(int16_t *sample, dsd_opts *opts, dsd_state *state);
+void spyserver_sighandler(void);
+void spyserver_tune(dsd_opts *opts, long int frequency);
+long int spyserver_return_rms(void);
+void spyserver_clean_queue(void);
+int spyserver_get_max_gain(void);
+int spyserver_can_control(void);
+const char *spyserver_stream_mode_name(void);
+const char *spyserver_iq_fmt_name(void);
+uint32_t spyserver_get_center_freq(void);
+int spyserver_freq_out_of_range(uint32_t freq_hz, uint32_t *min_hz, uint32_t *max_hz);
+int spyserver_get_error(char *buf, size_t buf_sz, int *retrying_out, int *retry_in_sec_out);
+void spyserver_retry_now(void);
+int spyserver_get_afc_enabled(void);
+void spyserver_set_afc_enabled(int enabled);
+void spyserver_reset_afc(void);
+int spyserver_get_afc_hz(void);
+int spyserver_get_snr_db(void);
+int spyserver_get_fast_snr_db(void);
+int spyserver_fft_retuning(void);
+int spyserver_get_freq_snr_db(uint32_t freq_hz);
+int spyserver_get_fast_freq_snr_db(uint32_t freq_hz);
+int spyserver_get_spectrum(uint8_t *out_levels, int num_cols, uint32_t *start_hz_out, uint32_t *end_hz_out);
 #endif
 
 

@@ -72,6 +72,8 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
     {
       state->dmr_lrrp_source[slot] = source;
       state->dmr_lrrp_target[slot] = target;
+      state->data_conf_data[slot] = 0;
+      state->data_p_head[slot] = 0;
     }
 
     //store number of padding octets in a header to be used
@@ -142,6 +144,11 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
     uint8_t p_sap  = (uint8_t)ConvertBitIntoBytes(&dheader_bits[0], 4);
     uint8_t p_mfid = (uint8_t)ConvertBitIntoBytes(&dheader_bits[8], 8);
 
+    const dsd_opts * fmt_opts = (is_xpt || is_cap) ? NULL : opts;
+    char src_s[16], tgt_s[16];
+    dmr_format_id (fmt_opts, source, src_s, sizeof(src_s), 0);
+    dmr_format_id (fmt_opts, target, tgt_s, sizeof(tgt_s), 0);
+
     fprintf (stderr, "%s ", KGRN);
     fprintf (stderr, "\n");
     fprintf (stderr, " Slot %d Data Header - ", slot+1);
@@ -149,6 +156,7 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
     if (gi == 1 && dpf != 15) fprintf(stderr, "Group - ");
     if (gi == 0 && dpf != 15) fprintf(stderr, "Indiv - ");
 
+    uint8_t unk_dpf = 0;
     if (dpf == 0)       fprintf (stderr, "Unified Data Transport (UDT) ");
     else if (dpf == 1)  fprintf (stderr, "Response Packet ");
     else if (dpf == 2)  fprintf (stderr, "Unconfirmed Delivery ");
@@ -157,13 +165,16 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
     else if (dpf == 14) fprintf (stderr, "Short Data: Raw or S/P ");
     // else if (dpf == 15) fprintf (stderr, "Proprietary Packet Data");
     else if (dpf == 15) fprintf (stderr, "Extended"); //
-    else fprintf (stderr, "Reserved/Unknown DPF %X ", dpf);
+    else { fprintf (stderr, "Reserved/Unknown DPF %X ", dpf); unk_dpf = 1; }
 
     if (a == 1 && dpf != 15) fprintf(stderr, "- Response Requested ");
-    if (dpf != 15) fprintf (stderr, "- Source: %d Target: %d ", source, target);
+    if (dpf != 15) fprintf (stderr, "- Source: %s Target: %s ", src_s, tgt_s);
 
     //include the hash value if this is an XPT and if its IND data
     if (dpf != 15 && is_xpt == 1 && gi == 0) fprintf (stderr, "Hash: %d ", tg_hash);
+
+    if (unk_dpf && opts->payload == 0)
+      dmr_log_hex ("Header Payload", dheader, 10);
 
     //sap string handling
     if (dpf == 15) sap = p_sap;
@@ -182,14 +193,17 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
     //mfid string handling
     if (dpf == 15)
     {
-      if      (p_mfid == 0x10) sprintf (mfid_string, "%s", "Moto"); //could just also be a generic catch all for DMRA
-      else if (p_mfid == 0x58) sprintf (mfid_string, "%s", "Tait");
-      else if (p_mfid == 0x68) sprintf (mfid_string, "%s", "Hytera");
-      else if (p_mfid == 0x08) sprintf (mfid_string, "%s", "Hytera");
-      else if (p_mfid == 0x06) sprintf (mfid_string, "%s", "Trid/Mot");
-      else if (p_mfid == 0x77) sprintf (mfid_string, "%s", "VTX STD");
-      else if (p_mfid == 0x00) sprintf (mfid_string, "%s", "Standard");
-      else                     sprintf (mfid_string, "%s", "Other");
+      const char * name = dmr_mfid_name(p_mfid);
+      if (p_mfid == 0x00)
+        snprintf (mfid_string, sizeof(mfid_string), "%s", "Standard");
+      else if (p_mfid == 0x06)
+        snprintf (mfid_string, sizeof(mfid_string), "%s", "Trid/Mot");
+      else if (name != NULL)
+        snprintf (mfid_string, sizeof(mfid_string), "%s", name);
+      else
+        snprintf (mfid_string, sizeof(mfid_string), "%s", "Other");
+      if (p_mfid != 0)
+        state->dmr_mfid = p_mfid;
     }
 
     //udt format string handling
@@ -263,9 +277,11 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
 
     if (dpf == 1) //response data packet header //TODO: Convert to something more similar to P25 variant
     {
+      if (bf > 0)
+        state->data_header_blocks[slot] = bf;
       //mostly fleshed out response packet info
       char rsp_string[200]; memset(rsp_string, 0, sizeof(rsp_string));
-      sprintf (rsp_string, "DATA RESP TGT: %d; SRC: %d; ", target, source);
+      sprintf (rsp_string, "DATA RESP TGT: %s; SRC: %s; ", tgt_s, src_s);
       if (r_class == 0 && r_type == 1) strcat (rsp_string, "ACK - Success");
       if (r_class == 1)
       {
@@ -536,6 +552,9 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
 
       //reset the ctr
       state->data_byte_ctr[slot] = 0;
+
+      //reset confirmed data block CRC flags for blocks 1..126 while keeping [0] (header CRC)
+      memset (&state->data_block_crc_valid[slot][1], 0, sizeof(state->data_block_crc_valid[slot]) - 1);
     }
 
     //block storage sanity
@@ -543,13 +562,11 @@ void dmr_dheader (dsd_opts * opts, dsd_state * state, uint8_t dheader[], uint8_t
     //assuming we didn't receive the initial data header block on a p_head and then decremented it
     //3 or 4 seems to be the average safe value
     if (state->data_header_blocks[slot] < 1) state->data_header_blocks[slot] = 1; //
-    //set data header validity unless its a p_head (should be set prior, if received)
-    if (dpf != 15) state->data_header_valid[slot] = 1;
-
-    if (dpf != 1 && dpf != 15)
+    //set data header validity unless its a p_head (should be set prior, if received) or a 0-block response packet
+    if (dpf != 15)
     {
-      sprintf (state->dmr_lrrp_gps[slot], "Data Call - %s TGT: %d SRC: %d ", sap_string, target, source);
-      if (a == 1) strcat (state->dmr_lrrp_gps[slot], "- RSP REQ ");
+      state->data_header_valid[slot] = (dpf == 1 && bf == 0) ? 0 : 1;
+      dmr_talker_alias_reset(state, slot);
     }
 
     //store SAP value
@@ -579,9 +596,10 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
   //TODO: Make Text Format Modes seperate function to be used more generically by other things
   //TODO: LIP Format (make seperate functions, LIP also used by USBD)
   int i, j;
-  UNUSED(CRCCorrect);
-  UNUSED(opts);
+  uint8_t udt_unk = 0;
+  uint8_t udt_known = 1;
   int slot = state->currentslot;
+  uint8_t udt_slot = (uint8_t)(slot & 1);
 
   uint8_t cs_bits[8*12*5]; //maximum of 1 header and 4 blocks at 96 bits
   UNUSED(cs_bits);
@@ -647,23 +665,31 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
   // udt_format2 = 0x0B;
 
   //WIP: Add this to event history //TODO: Double check len values on Text Messages
+  const dsd_opts * fmt_opts = (strcmp (state->dmr_branding_sub, "XPT ") == 0 || strcmp (state->dmr_branding_sub, "Cap+ ") == 0) ? NULL : opts;
+  char src_s[16], tgt_s[16];
+  dmr_format_id (fmt_opts, udt_source, src_s, sizeof(src_s), 0);
+  dmr_format_id (fmt_opts, udt_target, tgt_s, sizeof(tgt_s), 0);
+
   char udt_string[500]; memset (udt_string, 0, sizeof(udt_string));
-  sprintf (udt_string, "UDT SRC: %d; TGT: %d; ", udt_source, udt_target);
+  char udt_fmt[32];    memset (udt_fmt, 0, sizeof(udt_fmt));
+  char udt_detail[400]; memset (udt_detail, 0, sizeof(udt_detail));
+  snprintf (udt_fmt, sizeof(udt_fmt), "UDT");
 
   //initial linebreak
   fprintf (stderr, "%s", KCYN);
   fprintf (stderr, "\n ");
-  fprintf (stderr, "Slot %d - SRC: %d; TGT: %d; UDT ", slot+1, udt_source, udt_target);
+  fprintf (stderr, "Slot %d - SRC: %s; TGT: %s; UDT ", slot+1, src_s, tgt_s);
 
   if (udt_format2 == 0x00)
   {
     fprintf (stderr, "Binary Data;");
-    strcat (udt_string, "Binary Data; ");
+    udt_unk = 1;
+    udt_known = 0;
   }
   else if (udt_format2 == 0x01) //appended addresses
   {
     fprintf (stderr, "Appended Addressing;\n ");
-    strcat (udt_string, "Appended Addressing; ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT Appended Addr");
     if (udt_uab == 1) end = 3;
     if (udt_uab == 2) end = 7;
     if (udt_uab == 3) end = 11;
@@ -673,7 +699,9 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
     fprintf (stderr, "ADDR:");
     for (i = 0; i < end; i++)
     {
-      fprintf (stderr, " %d;", (uint32_t)ConvertBitIntoBytes(&cs_bits[(i*24)+104], 24));
+      char addr_s[16];
+      uint32_t udt_addr = (uint32_t)ConvertBitIntoBytes(&cs_bits[(i*24)+104], 24);
+      fprintf (stderr, " %s;", dmr_format_id (fmt_opts, udt_addr, addr_s, sizeof(addr_s), 0));
     }
   }
   else if (udt_format2 == 0x02) //BCD 4-bit Dialer Digits
@@ -685,7 +713,8 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
     end -= udt_padnib; //subtract padnib since its also 4 bits
 
     fprintf (stderr, "Dialer BCD: ");
-    strcat (udt_string, "Dialer Digits: ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT Dialer");
+    size_t dlen = 0;
     for (i = 0; i < end; i++)
     {
       //dialer digits 7.2.9
@@ -696,19 +725,23 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
       else if (digit == 15) fprintf (stderr, " "); //null character
       else fprintf (stderr, "R:%X", digit); //reserved values on 12,13, and 14
 
-      char dc[2]; dc[1] = 0;
+      char dc = 0;
       if (digit < 10)
-        dc[0] = digit + 0x30;
+        dc = (char)(digit + 0x30);
       else if (digit == 10)
-        dc[0] = 0x2A;
+        dc = 0x2A;
       else if (digit == 11)
-        dc[0] = 0x23;
+        dc = 0x23;
       else if (digit == 15)
-        dc[0] = 0x20;
+        dc = 0x20;
       else //if 12, 13, 14, convert to its HEX letter representative C, D, or E
-        dc[0] = digit + 0x38;
-      
-      strcat (udt_string, dc);
+        dc = (char)(digit + 0x38);
+
+      if (dlen + 1 < sizeof(udt_detail))
+      {
+        udt_detail[dlen++] = dc;
+        udt_detail[dlen] = '\0';
+      }
     }
   }
   else if (udt_format2 == 0x03) //ISO7 format
@@ -719,17 +752,20 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
     if (udt_uab == 4) end = 52;
     end -= udt_padnib/2; //this may be more complex since its 7, so /7 and then if %7, add +1?
     fprintf (stderr, "ISO7 Text: "  );
-    strcat (udt_string, "ISO7 Text; ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT Text");
     // fprintf (stderr, " pad: %d; end: %d;", udt_padnib, end); //debug
-    sprintf (state->event_history_s[slot].Event_History_Items[0].text_message, "%s", " ");
+    size_t tlen = 0;
     for (i = 0; i < end; i++) //max 368/7 = 52 character max?
     {
       iso7c = (uint8_t)ConvertBitIntoBytes(&cs_bits[(i*7)+96], 7);
-      char i7c[2]; i7c[0] = iso7c; i7c[1] = 0;
       if (iso7c >= 0x20 && iso7c <= 0x7E) //Standard ASCII Set
       {
         fprintf (stderr, "%c", iso7c);
-        strcat (state->event_history_s[slot].Event_History_Items[0].text_message, i7c);
+        if (tlen + 1 < sizeof(udt_detail))
+        {
+          udt_detail[tlen++] = (char)iso7c;
+          udt_detail[tlen] = '\0';
+        }
       }
       else fprintf (stderr, " ");
     }
@@ -737,22 +773,25 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
   else if (udt_format2 == 0x04) //ISO8 format
   {
     fprintf (stderr, "ISO8 Text: "  );
-    strcat (udt_string, "ISO8 Text; ");
-    sprintf (state->event_history_s[slot].Event_History_Items[0].text_message, "%s", " ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT Text");
     if (udt_uab == 1) end = 10;
     if (udt_uab == 2) end = 22;
     if (udt_uab == 3) end = 34;
     if (udt_uab == 4) end = 46;
     end -= udt_padnib/2; //just going with /2 so that its 2*nib = byte format (might cut off last, not sure?)
     // fprintf (stderr, " pad: %d; end: %d;", udt_padnib, end); //debug
+    size_t tlen = 0;
     for (i = 0; i < end; i++)
     {
       iso8c = (uint8_t)ConvertBitIntoBytes(&cs_bits[(i*8)+96], 8);
-      char i8c[2]; i8c[0] = iso8c; i8c[1] = 0; 
       if (iso8c >= 0x20 && iso8c <= 0x7E) //Standard ASCII Set
       {
         fprintf (stderr, "%c", iso8c);
-        strcat (state->event_history_s[slot].Event_History_Items[0].text_message, i8c);
+        if (tlen + 1 < sizeof(udt_detail))
+        {
+          udt_detail[tlen++] = (char)iso8c;
+          udt_detail[tlen] = '\0';
+        }
       }
         
       // else if (iso8c >= 0x81 && iso8c <= 0xFE) //Extended ASCII Set
@@ -769,17 +808,19 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
     end -= udt_padnib/4;
     fprintf (stderr, "UTF16 Text: "  );
     // fprintf (stderr, " pad: %d; end: %d;", udt_padnib, end); //debug
-    strcat (udt_string, "UTF16 Text; ");
-    sprintf (state->event_history_s[slot].Event_History_Items[0].text_message, "%s", " ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT Text");
+    size_t tlen = 0;
     for (i = 0; i < end; i++) //368/16 = 23 character max?
     {
       utf16c = (uint16_t)ConvertBitIntoBytes(&cs_bits[(i*16)+96], 16);
-      char u16[2]; u16[0] = utf16c & 0xFF; u16[1] = 0;
       if (utf16c >= 0x20 && utf16c != 0x7F) //avoid control chars
       {
         fprintf (stderr, "%lc", utf16c); //will using lc work here? May depend on console locale settings?
-        if (utf16c >= 0x20 && utf16c < 0x7F)
-          strcat (state->event_history_s[slot].Event_History_Items[0].text_message, u16);
+        if (utf16c >= 0x20 && utf16c < 0x7F && tlen + 1 < sizeof(udt_detail))
+        {
+          udt_detail[tlen++] = (char)(utf16c & 0xFF);
+          udt_detail[tlen] = '\0';
+        }
       }
         
       else fprintf (stderr, " ");
@@ -789,25 +830,25 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
   {
     if (udt_uab == 1) //IP4
     {
-      fprintf (stderr, "IP4: ");
-      fprintf (stderr, "%d.",(uint8_t)ConvertBitIntoBytes(&cs_bits[96+0], 8));
-      fprintf (stderr, "%d.",(uint8_t)ConvertBitIntoBytes(&cs_bits[96+8], 8));
-      fprintf (stderr, "%d.",(uint8_t)ConvertBitIntoBytes(&cs_bits[96+16], 8));
-      fprintf (stderr, "%d", (uint8_t)ConvertBitIntoBytes(&cs_bits[96+24], 8));
-      strcat (udt_string, "IP4; ");
+      uint8_t ip4[4];
+      ip4[0] = (uint8_t)ConvertBitIntoBytes(&cs_bits[96+0], 8);
+      ip4[1] = (uint8_t)ConvertBitIntoBytes(&cs_bits[96+8], 8);
+      ip4[2] = (uint8_t)ConvertBitIntoBytes(&cs_bits[96+16], 8);
+      ip4[3] = (uint8_t)ConvertBitIntoBytes(&cs_bits[96+24], 8);
+      fprintf (stderr, "IP4: %u.%u.%u.%u", ip4[0], ip4[1], ip4[2], ip4[3]);
+      snprintf (udt_fmt, sizeof(udt_fmt), "UDT IP4");
+      snprintf (udt_detail, sizeof(udt_detail), "%u.%u.%u.%u", ip4[0], ip4[1], ip4[2], ip4[3]);
     }
     else //IP6
     {
-      fprintf (stderr, "IP6: ");
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+0], 16));
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+16], 16));
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+32], 16));
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+48], 16));
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+64], 16));
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+80], 16));
-      fprintf (stderr, "%04X:",(uint16_t)ConvertBitIntoBytes(&cs_bits[96+96], 16));
-      fprintf (stderr, "%04X", (uint16_t)ConvertBitIntoBytes(&cs_bits[96+112], 16));
-      strcat (udt_string, "IP6; ");
+      uint16_t ip6[8];
+      for (int k = 0; k < 8; k++)
+        ip6[k] = (uint16_t)ConvertBitIntoBytes(&cs_bits[96+(k*16)], 16);
+      fprintf (stderr, "IP6: %04X:%04X:%04X:%04X:%04X:%04X:%04X:%04X",
+               ip6[0], ip6[1], ip6[2], ip6[3], ip6[4], ip6[5], ip6[6], ip6[7]);
+      snprintf (udt_fmt, sizeof(udt_fmt), "UDT IP6");
+      snprintf (udt_detail, sizeof(udt_detail), "%04X:%04X:%04X:%04X:%04X:%04X:%04X:%04X",
+                ip6[0], ip6[1], ip6[2], ip6[3], ip6[4], ip6[5], ip6[6], ip6[7]);
     }
   }
   else if (udt_format2 == 0x0A) //Mixed Address/UTF-16BE
@@ -817,19 +858,26 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
     if (udt_uab == 3) end = 15;
     if (udt_uab == 4) end = 21;
     end -= udt_padnib/4;
-    fprintf (stderr, "Address: %d; ", (uint32_t)ConvertBitIntoBytes(&cs_bits[96+8], 24));
+    char addr_s[16];
+    uint32_t mixed_addr = (uint32_t)ConvertBitIntoBytes(&cs_bits[96+8], 24);
+    dmr_format_id (fmt_opts, mixed_addr, addr_s, sizeof(addr_s), 0);
+    fprintf (stderr, "Address: %s; ", addr_s);
     fprintf (stderr, "UTF16 Text: "  );
-    strcat (udt_string, "Mixed Add/Text; ");
-    sprintf (state->event_history_s[slot].Event_History_Items[0].text_message, "Address: %d;", (uint32_t)ConvertBitIntoBytes(&cs_bits[96+8], 24));
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT Text");
+    size_t tlen = (size_t)snprintf (udt_detail, sizeof(udt_detail), "Address: %s; ", addr_s);
+    if (tlen >= sizeof(udt_detail))
+      tlen = sizeof(udt_detail) - 1;
     for (i = 0; i < end; i++) //368/16 = 21 character max
     {
       utf16c = (uint16_t)ConvertBitIntoBytes(&cs_bits[(i*16)+96+32], 16);
-      char u16[2]; u16[0] = utf16c & 0xFF; u16[1] = 0;
       if (utf16c >= 0x20 && utf16c != 0x7F) //avoid control chars
       {
         fprintf (stderr, "%lc", utf16c);
-        if (utf16c >= 0x20 && utf16c < 0x7F)
-          strcat (state->event_history_s[slot].Event_History_Items[0].text_message, u16);
+        if (utf16c >= 0x20 && utf16c < 0x7F && tlen + 1 < sizeof(udt_detail))
+        {
+          udt_detail[tlen++] = (char)(utf16c & 0xFF);
+          udt_detail[tlen] = '\0';
+        }
       }
         
       else fprintf (stderr, " ");
@@ -839,66 +887,153 @@ void dmr_udt_decoder (dsd_opts * opts, dsd_state * state, uint8_t * block_bytes,
   {
     //Would be nice to be able to test these all out to make sure the conditions are okay, etc
     fprintf (stderr, "NMEA"  );
-    strcat (udt_string, "NMEA; ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT NMEA");
     if (cs_bits[96] == 1) //check if its encrypted first
+    {
       fprintf (stderr, " Encrypted Format :("  ); //sad face
-    else if (udt_uab == 1)
-      nmea_iec_61162_1 (opts, state, cs_bits+96, udt_source, 1); //short format w/ 1 appended block
-    else if (udt_uab == 2)
-      nmea_iec_61162_1 (opts, state, cs_bits+96, udt_source, 2); //standard long format w/ 2 appended blocks
+      udt_known = 0;
+    }
+    else if (udt_uab == 1 || udt_uab == 2)
+    {
+      if (CRCCorrect)
+      {
+        char saved_gps[2000]; saved_gps[0] = '\0';
+        if (state->event_history_s != NULL)
+        {
+          snprintf (saved_gps, sizeof(saved_gps), "%.1999s", state->event_history_s[udt_slot].Event_History_Items[0].gps_s);
+          state->event_history_s[udt_slot].Event_History_Items[0].gps_s[0] = '\0';
+        }
+        nmea_iec_61162_1 (opts, state, cs_bits+96, udt_source, (udt_uab == 1) ? 1 : 2);
+        if (state->event_history_s != NULL)
+        {
+          const char * gs = state->event_history_s[udt_slot].Event_History_Items[0].gps_s;
+          if (gs[0] != '\0' && strncmp (gs, "BUMBLEBEETUNA", 13) != 0)
+            snprintf (udt_detail, sizeof(udt_detail), "%.399s", gs);
+          snprintf (state->event_history_s[udt_slot].Event_History_Items[0].gps_s,
+                    sizeof(state->event_history_s[udt_slot].Event_History_Items[0].gps_s), "%.1999s", saved_gps);
+        }
+      }
+    }
     //check the 'spare' bits from 184 to 192 to see if this is a manufacturer specific nmea format
     else if (udt_uab == 3) //mfid format w/ 2 appended blocks -- format unspecified
+    {
       fprintf  (stderr, " Unspecified MFID Format: %02X;", (uint8_t)ConvertBitIntoBytes(&cs_bits[184], 8));
+      udt_unk = 1;
+      udt_known = 0;
+    }
     else
+    {
       fprintf (stderr, " Reserved Format; ");
+      udt_unk = 1;
+      udt_known = 0;
+    }
   }
   else if (udt_format2 == 0x0B)
   {
     //unsure of how this is structured for UDT Blocks, would assume one appended block of same format
     //but could also be full blown LIP protocol that is also found in tetra that would require the PDU
     //type bit to be read and then to decode accordingly, this assumes its the modified Short PDU that USBD uses
-    strcat (udt_string, "LIP; ");
+    snprintf (udt_fmt, sizeof(udt_fmt), "UDT LIP");
     fprintf (stderr, "\n");
-    lip_protocol_decoder (opts, state, cs_bits+96); //start on first appended block, and not header
+    if (CRCCorrect)
+    {
+      char saved_gps[2000]; saved_gps[0] = '\0';
+      if (state->event_history_s != NULL)
+      {
+        snprintf (saved_gps, sizeof(saved_gps), "%.1999s", state->event_history_s[udt_slot].Event_History_Items[0].gps_s);
+        state->event_history_s[udt_slot].Event_History_Items[0].gps_s[0] = '\0';
+      }
+      lip_protocol_decoder (opts, state, cs_bits+96); //start on first appended block, and not header
+      if (state->event_history_s != NULL)
+      {
+        const char * gs = state->event_history_s[udt_slot].Event_History_Items[0].gps_s;
+        if (gs[0] != '\0' && strncmp (gs, "BUMBLEBEETUNA", 13) != 0)
+          snprintf (udt_detail, sizeof(udt_detail), "%.399s", gs);
+        snprintf (state->event_history_s[udt_slot].Event_History_Items[0].gps_s,
+                  sizeof(state->event_history_s[udt_slot].Event_History_Items[0].gps_s), "%.1999s", saved_gps);
+      }
+    }
 
   }
   else if (udt_format2 == 0x08 || udt_format2 == 0x09)
   {
     fprintf (stderr, "MFID SPEC %02X: ", udt_format2);
     //use -Z to expose this
-    strcat (udt_string, "MFID Specific; ");
+    udt_unk = 1;
+    udt_known = 0;
   }
   else
   {
     fprintf (stderr, "Reserved %02X: ", udt_format2);
-    strcat (udt_string, "Reserved; ");
+    udt_unk = 1;
+    udt_known = 0;
     //use -Z to expose this
+  }
+  if (udt_unk && CRCCorrect && opts->payload == 0 && udt_uab >= 1 && udt_uab <= 4)
+  {
+    size_t eff_uab = (udt_format2 == 0x05 && udt_uab == 3) ? 2 : (size_t)udt_uab;
+    size_t udt_payload_len = eff_uab * 12 - 2;
+    dmr_log_hex ("UDT Payload", block_bytes + 12, udt_payload_len);
   }
   fprintf (stderr, "%s", KNRM);
 
-  if (slot == 0)
+  if (udt_known && CRCCorrect)
   {
-    state->lastsrc = udt_source;
-    state->lasttg = udt_target;
+    int udt_has_subline = (udt_format2 == 0x03 || udt_format2 == 0x04 || udt_format2 == 0x05 ||
+                           udt_format2 == 0x07 || udt_format2 == 0x0A || udt_format2 == 0x0B);
+    char udt_nc[500];
+    if (udt_detail[0] != '\0')
+      snprintf (udt_nc, sizeof(udt_nc), "%.31s (%s->%s) %.399s", udt_fmt, src_s, tgt_s, udt_detail);
+    else
+      snprintf (udt_nc, sizeof(udt_nc), "%.31s (%s->%s)", udt_fmt, src_s, tgt_s);
+
+    snprintf (state->dmr_lrrp_gps[udt_slot], sizeof(state->dmr_lrrp_gps[udt_slot]), "%.499s", udt_nc);
+
+    if (udt_has_subline)
+      snprintf (udt_string, sizeof(udt_string), "%.31s (%s->%s)", udt_fmt, src_s, tgt_s);
+    else
+      snprintf (udt_string, sizeof(udt_string), "%.499s", udt_nc);
+
+    if (udt_source != 0 || udt_target != 0)
+    {
+      uint32_t udt_ev_src = udt_source ? udt_source : udt_target;
+      uint32_t udt_ev_tgt = udt_source ? udt_target : udt_source;
+      if (slot == 0)
+      {
+        state->lastsrc = udt_ev_src;
+        state->lasttg = udt_ev_tgt;
+      }
+      else
+      {
+        state->lastsrcR = udt_ev_src;
+        state->lasttgR = udt_ev_tgt;
+      }
+      watchdog_event_datacall (opts, state, udt_ev_src, udt_ev_tgt, udt_string, slot);
+      if (state->event_history_s != NULL && udt_detail[0] != '\0')
+      {
+        if (udt_format2 == 0x03 || udt_format2 == 0x04 || udt_format2 == 0x07 || udt_format2 == 0x0A)
+          snprintf (state->event_history_s[udt_slot].Event_History_Items[0].text_message,
+                    sizeof(state->event_history_s[udt_slot].Event_History_Items[0].text_message),
+                    " %.399s", udt_detail);
+        else if (udt_format2 == 0x05 || udt_format2 == 0x0B)
+          snprintf (state->event_history_s[udt_slot].Event_History_Items[0].gps_s,
+                    sizeof(state->event_history_s[udt_slot].Event_History_Items[0].gps_s),
+                    "%.399s", udt_detail);
+      }
+      if (slot == 0)
+      {
+        state->lastsrc = 0;
+        state->lasttg = 0;
+      }
+      else
+      {
+        state->lastsrcR = 0;
+        state->lasttgR = 0;
+      }
+      watchdog_event_history(opts, state, slot);
+      watchdog_event_current(opts, state, slot);
+    }
   }
-  else
-  {
-    state->lastsrcR = udt_source;
-    state->lasttgR = udt_target;
-  }
-  watchdog_event_datacall (opts, state, udt_source, udt_target, udt_string, slot);
-  if (slot == 0)
-  {
-    state->lastsrc = 0;
-    state->lasttg = 0;
-  }
-  else
-  {
-    state->lastsrcR = 0;
-    state->lasttgR = 0;
-  }
-  watchdog_event_history(opts, state, slot);
-  watchdog_event_current(opts, state, slot);
 }
 
 //assemble the blocks as they come in, shuffle them into the unified dmr_pdu_sf
@@ -1336,6 +1471,24 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
       #endif
       //End DMR Data PDU Decryption
 
+      int pdu_crc_ok = (CRCCorrect != 0) ? 1 : 0;
+      if (pdu_crc_ok && state->data_conf_data[slot] == 1)
+      {
+        int b_start = (state->data_p_head[slot] == 1) ? 2 : 1;
+        int bc_max = (int)sizeof(state->data_block_crc_valid[slot]) - 1;
+        if (block_num < bc_max)
+          bc_max = block_num;
+        for (int b = b_start; b <= bc_max; b++)
+        {
+          if (state->data_block_crc_valid[slot][b] == 0)
+          {
+            pdu_crc_ok = 0;
+            break;
+          }
+        }
+      }
+      state->dmr_pdu_crc_err[slot] = pdu_crc_ok ? 0 : 1;
+
       //decode PDU
       if (enc_check == 1 && decrypted_pdu == 0) //check for encryption and if it was decrypted first or not
       {
@@ -1353,15 +1506,48 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
           kid = state->payload_keyid;
         else kid = state->payload_keyidR;
 
+        const dsd_opts * fmt_opts = (strcmp (state->dmr_branding_sub, "XPT ") == 0 || strcmp (state->dmr_branding_sub, "Cap+ ") == 0) ? NULL : opts;
+        char tgt_s[16], src_s[16];
+        dmr_format_id (fmt_opts, (uint32_t)state->dmr_lrrp_target[slot], tgt_s, sizeof(tgt_s), 0);
+        dmr_format_id (fmt_opts, (uint32_t)state->dmr_lrrp_source[slot], src_s, sizeof(src_s), 0);
+
         char enc_str[200]; memset (enc_str, 0, sizeof(enc_str));
-        sprintf (enc_str, "DATA TGT: %lld; SRC: %lld; ENC PDU; ALG: %02X; KID: %02X;", state->dmr_lrrp_target[slot], state->dmr_lrrp_source[slot], alg, kid);
+        sprintf (enc_str, "Encrypted PDU (%s->%s) ALG:%02X KID:%02X", src_s, tgt_s, alg, kid);
         sprintf (state->dmr_lrrp_gps[slot], "%s", enc_str);
         watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], enc_str, slot);
       }
       else if (CRCCorrect || opts->aggressive_framesync == 0)
       {
         //may need to make adjustments for various compressed headers for starting point, etc?
-        if (state->data_header_sap[slot] == 4) //IP based
+        if (state->data_header_format[slot] == 1) //Response Packet (Selective ACK bitmap)
+        {
+          if (pdu_crc_ok)
+          {
+            size_t raw_bytes = (state->data_byte_ctr[slot] > 0)
+                                 ? (size_t)state->data_byte_ctr[slot]
+                                 : (size_t)(blocks + 1) * (size_t)block_len;
+            size_t sack_bytes = (raw_bytes > 4) ? (raw_bytes - 4) : 0;
+            if (sack_bytes > sizeof(state->dmr_pdu_sf[slot]))
+              sack_bytes = sizeof(state->dmr_pdu_sf[slot]);
+            fprintf (stderr, "%s\n DATA SACK Retry Blocks:", KYEL);
+            int missing = 0;
+            for (size_t b = 0; b < sack_bytes; b++)
+            {
+              for (int bit = 0; bit < 8; bit++)
+              {
+                if (((state->dmr_pdu_sf[slot][b] >> bit) & 1) == 0)
+                {
+                  fprintf (stderr, " %zu", b * 8 + (size_t)bit);
+                  missing++;
+                }
+              }
+            }
+            if (missing == 0)
+              fprintf (stderr, " None");
+            fprintf (stderr, ";%s", KNRM);
+          }
+        }
+        else if (state->data_header_sap[slot] == 4) //IP based
         {
           uint16_t len = ((blocks+1)*block_len)-4; //total number of bytes in PDU minus 4 CRC32 bytes
           decode_ip_pdu (opts, state, len, state->dmr_pdu_sf[slot]);
@@ -1374,15 +1560,22 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
         else if (state->data_header_sap[slot] == 2 || state->data_header_sap[slot] == 3) //TCP and UDP Compression (may only be 3 UDP compression, unknown)
         {
           uint8_t  poc = state->data_block_poc[slot]; //need to test if others also need this
-          uint16_t len = ((blocks+1)*block_len)-4 - poc; //total number of bytes in PDU minus 4 CRC32 bytes and padding bytes
+          size_t raw_bytes = (state->data_byte_ctr[slot] > 0)
+                               ? (size_t)state->data_byte_ctr[slot]
+                               : (size_t)(blocks + 1) * (size_t)block_len;
+          if (raw_bytes > sizeof(state->dmr_pdu_sf[slot]))
+            raw_bytes = sizeof(state->dmr_pdu_sf[slot]);
+          size_t overhead = (size_t)poc + 4;
+          uint16_t len = (raw_bytes > overhead) ? (uint16_t)(raw_bytes - overhead) : 0;
           dmr_udp_comp_pdu (opts, state, len, state->dmr_pdu_sf[slot]);
         }
         else if (state->data_header_sap[slot] == 1 && state->dmr_pdu_sf[slot][1] == 0x10) //MNIS Proprietary Header
         {
-          //len calc
+          //len calc: total bytes minus padding, 4-byte CRC32, and 7-byte MNIS header
           uint16_t ctr = state->data_byte_ctr[slot];
           uint8_t  poc = state->data_block_poc[slot];
-          uint16_t len = ctr-poc-4-7-3;
+          uint16_t overhead = (uint16_t)poc + 4 + 7;
+          uint16_t len = (ctr > overhead) ? (uint16_t)(ctr - overhead) : 0;
 
           //sanity check
           if (len > 150)
@@ -1396,46 +1589,182 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
           fprintf (stderr, "\n DST(MNIS): %08d; ", mdst);
 
           //TODO: Look for samples with various types in them
-          uint8_t  mnis_type  = state->dmr_pdu_sf[slot][4];
-          if      (mnis_type == 0x01) fprintf (stderr, "MNIS LOCN; ");
-          else if (mnis_type == 0x11) fprintf (stderr, "MNIS LRRP; ");
-          else if (mnis_type == 0x33) fprintf (stderr, "MNIS ARS;  ");
-          else if (mnis_type == 0x88) fprintf (stderr, "MNIS XCMP; ");
-          else fprintf (stderr, "Unknown MNIS Type: %02X; ", mnis_type);
+          uint8_t  mnis_hdr_fmt = state->dmr_pdu_sf[slot][3];
+          uint8_t  mnis_type    = state->dmr_pdu_sf[slot][4];
+          uint16_t mnis_id      = (state->dmr_pdu_sf[slot][5] << 8) | state->dmr_pdu_sf[slot][6];
 
-          //unknown value after type field and before start of data field (at least on LRRP)
-          uint16_t mnis_unk = (state->dmr_pdu_sf[slot][5] << 8) | state->dmr_pdu_sf[slot][6];
-          fprintf (stderr, " ???: %04X", mnis_unk);
+          int mnis_is_lrrp = (mnis_type == 0x11);
+          int mnis_is_ars  = (mnis_type == 0x33);
+          int mnis_is_locn = (mnis_type == 0x01);
+          int mnis_is_xcmp = (mnis_type == 0x88);
+          int mnis_is_explicit_udp = (mnis_type == 0x00 && mnis_hdr_fmt == 0x04 && len >= 4);
+          int mnis_ars_ev = 0;
+          int mnis_lrrp_ok = 0;
+          int mnis_locn_ok = 0;
+          int mnis_unknown_udp = 0;
 
-          sprintf (state->dmr_lrrp_gps[slot], "MNIS SRC: %d; DST: %d; ", msrc, mdst);
-
-          if (mnis_type == 0x11) //+7 offset
-            dmr_lrrp (opts, state, len, msrc, mdst, state->dmr_pdu_sf[slot]+7);
-          else if (mnis_type == 0x33) //check any potential texts in this message
-            utf8_to_text(state, 0, 15, state->dmr_pdu_sf[slot]+7); //seen some ARS radio IDs in ASCII/ISO7/UTF8 format here
-          else if (mnis_type == 0x01) //nothing to test this with
+          if (mnis_is_explicit_udp)
           {
-            utf8_to_text(state, 0, len-offset, state->dmr_pdu_sf[slot]+7);
-            dmr_locn(opts, state, len, state->dmr_pdu_sf[slot]+7);
-            sprintf (state->event_history_s[slot].Event_History_Items[0].gps_s, "%s", state->dmr_lrrp_gps[slot]);
+            uint16_t mnis_sport = (uint16_t)((state->dmr_pdu_sf[slot][7] << 8) | state->dmr_pdu_sf[slot][8]);
+            uint16_t mnis_dport = (uint16_t)((state->dmr_pdu_sf[slot][9] << 8) | state->dmr_pdu_sf[slot][10]);
+            uint8_t * mnis_payload = state->dmr_pdu_sf[slot] + 11;
+            uint16_t mnis_plen = (uint16_t)(len - 4);
+
+            if (mnis_sport == 4009 || mnis_dport == 4009)
+            {
+              fprintf (stderr, "MNIS OTAP (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]),
+                        "OTAP (%u->%u) UDP %u->%u", msrc, mdst, mnis_sport, mnis_dport);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("OTAP Payload", mnis_payload, mnis_plen);
+            }
+            else if (mnis_sport == 4001 || mnis_dport == 4001)
+            {
+              fprintf (stderr, "MNIS LRRP (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              mnis_is_lrrp = 1;
+              mnis_lrrp_ok = dmr_lrrp (opts, state, mnis_plen, msrc, mdst, mnis_payload);
+            }
+            else if (mnis_sport == 4005 || mnis_dport == 4005)
+            {
+              fprintf (stderr, "MNIS ARS (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              mnis_is_ars = 1;
+              mnis_ars_ev = dmr_ars (opts, state, mnis_plen, msrc, mdst, mnis_payload);
+            }
+            else if (mnis_sport == 4007 || mnis_dport == 4007)
+            {
+              fprintf (stderr, "MNIS TMS (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]),
+                        "TMS (%u->%u) UDP %u->%u", msrc, mdst, mnis_sport, mnis_dport);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("TMS Payload", mnis_payload, mnis_plen);
+            }
+            else if (mnis_sport == 4008 || mnis_dport == 4008)
+            {
+              fprintf (stderr, "MNIS Telemetry (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]),
+                        "Telemetry (%u->%u) UDP %u->%u", msrc, mdst, mnis_sport, mnis_dport);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("Telemetry Payload", mnis_payload, mnis_plen);
+            }
+            else if (mnis_sport == 4012 || mnis_dport == 4012)
+            {
+              fprintf (stderr, "MNIS Battery Management (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]),
+                        "Batt. Man. (%u->%u) UDP %u->%u", msrc, mdst, mnis_sport, mnis_dport);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("Batt. Man. Payload", mnis_payload, mnis_plen);
+            }
+            else if (mnis_sport == 4013 || mnis_dport == 4013)
+            {
+              fprintf (stderr, "MNIS Job Ticket Server (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]),
+                        "JTS (%u->%u) UDP %u->%u", msrc, mdst, mnis_sport, mnis_dport);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("JTS Payload", mnis_payload, mnis_plen);
+            }
+            else if (mnis_sport == 4069 || mnis_dport == 4069)
+            {
+              fprintf (stderr, "MNIS TRBOnet SCADA (UDP %u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]),
+                        "SCADA (%u->%u) UDP %u->%u", msrc, mdst, mnis_sport, mnis_dport);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("SCADA Payload", mnis_payload, mnis_plen);
+            }
+            else
+            {
+              mnis_unknown_udp = 1;
+              fprintf (stderr, "MNIS UDP (%u->%u);  ID: %04X", mnis_sport, mnis_dport, mnis_id);
+              if (pdu_crc_ok && mnis_plen > 0)
+                dmr_log_hex ("MNIS UDP Payload", mnis_payload, mnis_plen);
+            }
+          }
+          else
+          {
+            if      (mnis_type == 0x01) fprintf (stderr, "MNIS LOCN; ");
+            else if (mnis_type == 0x11) fprintf (stderr, "MNIS LRRP; ");
+            else if (mnis_type == 0x33) fprintf (stderr, "MNIS ARS;  ");
+            else if (mnis_type == 0x88) fprintf (stderr, "MNIS XCMP; ");
+            else fprintf (stderr, "Unknown MNIS Type: %02X; ", mnis_type);
+
+            //16-bit IPv4 ID / packet sequence number from compressed MNIS header
+            fprintf (stderr, " ID: %04X", mnis_id);
+
+            if (mnis_type == 0x11) //+7 offset
+              mnis_lrrp_ok = dmr_lrrp (opts, state, len, msrc, mdst, state->dmr_pdu_sf[slot]+7);
+            else if (mnis_type == 0x33) //+7 offset
+              mnis_ars_ev = dmr_ars (opts, state, len, msrc, mdst, state->dmr_pdu_sf[slot]+7);
+            else if (mnis_type == 0x88)
+              snprintf (state->dmr_lrrp_gps[slot], sizeof(state->dmr_lrrp_gps[slot]), "XCMP (%u->%u)", msrc, mdst);
+            else if (mnis_type == 0x01) //nothing to test this with
+            {
+              if (len > (uint16_t)offset)
+                utf8_to_text(state, 0, len-offset, state->dmr_pdu_sf[slot]+7);
+              mnis_locn_ok = dmr_locn(opts, state, len, state->dmr_pdu_sf[slot]+7);
+            }
           }
 
           //dump to event history
-          if (mnis_type != 0x11 && mnis_type != 0x01) //if not LRRP or LOCN
+          if (mnis_is_lrrp && state->dmr_last_gps_s[slot][0] != '\0')
           {
-            char mnis_str[200]; memset (mnis_str, 0, sizeof(mnis_str));
-            sprintf (mnis_str, "MNIS TGT: %lld; SRC: %lld;", state->dmr_lrrp_target[slot], state->dmr_lrrp_source[slot]);
-            watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], mnis_str, slot);
+            char lrrp_ev[64];
+            snprintf (lrrp_ev, sizeof(lrrp_ev), "LRRP GPS Fix (%llu->%llu)",
+                      state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot]);
+            watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], lrrp_ev, slot);
+            if (state->event_history_s != NULL)
+              snprintf (state->event_history_s[slot].Event_History_Items[0].gps_s,
+                        sizeof(state->event_history_s[slot].Event_History_Items[0].gps_s),
+                        "%s", state->dmr_last_gps_s[slot]);
+            state->dmr_last_gps_s[slot][0] = '\0';
           }
-          else if (mnis_type == 0x11 || mnis_type == 0x01) //LRRP or LOCN
+          else if ((mnis_is_lrrp && mnis_lrrp_ok) || (mnis_is_locn && mnis_locn_ok) || (mnis_is_ars && mnis_ars_ev)) //LRRP, LOCN, or ARS Ack/Dereg
+          {
             watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], state->dmr_lrrp_gps[slot], slot);
+            if (mnis_is_locn && mnis_locn_ok && state->event_history_s != NULL)
+              snprintf (state->event_history_s[slot].Event_History_Items[0].gps_s,
+                        sizeof(state->event_history_s[slot].Event_History_Items[0].gps_s),
+                        "%s", state->dmr_lrrp_gps[slot]);
+          }
+          else if (mnis_is_explicit_udp && !mnis_is_ars && !mnis_is_lrrp && !mnis_unknown_udp)
+            watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], state->dmr_lrrp_gps[slot], slot);
+          else if (!mnis_is_ars && !mnis_is_lrrp && !mnis_is_explicit_udp) //XCMP or genuinely unknown MNIS types
+          {
+            if (mnis_is_xcmp)
+              watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], state->dmr_lrrp_gps[slot], slot);
+            if (pdu_crc_ok && ctr > 0)
+            {
+              size_t mnis_full = (ctr > (uint16_t)(poc + 4)) ? (size_t)(ctr - poc - 4) : (size_t)ctr;
+              if (mnis_full > sizeof(state->dmr_pdu_sf[slot]))
+                mnis_full = sizeof(state->dmr_pdu_sf[slot]);
+              dmr_log_hex ("MNIS Frame", state->dmr_pdu_sf[slot], mnis_full);
+            }
+          }
 
         }
         else
         {
+          const dsd_opts * fmt_opts = (strcmp (state->dmr_branding_sub, "XPT ") == 0 || strcmp (state->dmr_branding_sub, "Cap+ ") == 0) ? NULL : opts;
+          char tgt_s[16], src_s[16];
+          dmr_format_id (fmt_opts, (uint32_t)state->dmr_lrrp_target[slot], tgt_s, sizeof(tgt_s), 0);
+          dmr_format_id (fmt_opts, (uint32_t)state->dmr_lrrp_source[slot], src_s, sizeof(src_s), 0);
           char unk_str[200]; memset (unk_str, 0, sizeof(unk_str));
-          sprintf (unk_str, "DATA TGT: %lld; SRC: %lld; Unknown PDU Format;", state->dmr_lrrp_target[slot], state->dmr_lrrp_source[slot]);
+          sprintf (unk_str, "DATA TGT: %s; SRC: %s; Unknown PDU Format;", tgt_s, src_s);
           watchdog_event_datacall (opts, state, state->dmr_lrrp_source[slot], state->dmr_lrrp_target[slot], unk_str, slot);
+          if (pdu_crc_ok)
+          {
+            fprintf (stderr, "%s\n Unknown Data PDU (SAP: %d; DPF: %d);",
+                     KYEL, state->data_header_sap[slot], state->data_header_format[slot]);
+            if (opts->payload == 0)
+            {
+              size_t raw_bytes = (state->data_byte_ctr[slot] > 0)
+                                   ? (size_t)state->data_byte_ctr[slot]
+                                   : (size_t)(blocks + 1) * (size_t)block_len;
+              size_t pdu_bytes = (raw_bytes > 4) ? (raw_bytes - 4) : raw_bytes;
+              if (pdu_bytes > sizeof(state->dmr_pdu_sf[slot]))
+                pdu_bytes = sizeof(state->dmr_pdu_sf[slot]);
+              dmr_log_hex ("PDU Payload", state->dmr_pdu_sf[slot], pdu_bytes);
+            }
+            fprintf (stderr, "%s", KNRM);
+          }
         }
       }
 
@@ -1480,6 +1809,8 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
       state->data_byte_ctr[slot] = 0;
       //reset ks start value
       state->data_ks_start[slot] = 0;
+      //reset PDU CRC error flag
+      state->dmr_pdu_crc_err[slot] = 0;
 
     } //end completed sf
 
@@ -1650,6 +1981,8 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
     state->data_byte_ctr[slot] = 0;
     //reset ks start value
     state->data_ks_start[slot] = 0;
+    //reset PDU CRC error flag
+    state->dmr_pdu_crc_err[slot] = 0;
   }
 
   //else if the end of MBC Header and Blocks
@@ -1689,7 +2022,10 @@ void dmr_block_assembler (dsd_opts * opts, dsd_state * state, uint8_t block_byte
 void dmr_reset_blocks (dsd_opts * opts, dsd_state * state)
 {
   UNUSED(opts);
-  memset (state->gi, -1, sizeof(state->gi));
+  if (state->lastsrc == 0 && state->lasttg == 0)
+    state->gi[0] = -1;
+  if (state->lastsrcR == 0 && state->lasttgR == 0)
+    state->gi[1] = -1;
   memset (state->data_p_head, 0, sizeof(state->data_p_head));
   memset (state->data_conf_data, 0, sizeof(state->data_conf_data));
   memset (state->dmr_pdu_sf, 0, sizeof(state->dmr_pdu_sf));
@@ -1697,6 +2033,7 @@ void dmr_reset_blocks (dsd_opts * opts, dsd_state * state)
   memset (state->data_block_poc, 0, sizeof(state->data_block_poc));
   memset (state->data_byte_ctr, 0, sizeof(state->data_byte_ctr));
   memset (state->data_ks_start, 0, sizeof(state->data_ks_start));
+  memset (state->dmr_pdu_crc_err, 0, sizeof(state->dmr_pdu_crc_err));
   memset (state->data_header_blocks, 1, sizeof(state->data_header_blocks));
   memset (state->data_block_crc_valid, 0, sizeof(state->data_block_crc_valid));
   memset (state->dmr_lrrp_source, 0, sizeof(state->dmr_lrrp_source));

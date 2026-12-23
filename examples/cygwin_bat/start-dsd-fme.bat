@@ -7,7 +7,7 @@
 @REM If you paid for, or were otherwise fleeced for this software, DEMAND YOUR MONEY BACK!
 @REM
 @REM This software is designed to be used with an SDR receiver (like SDR++ or SDR#) with TCP input,
-@REM RTL Input, media file playback over virtual cables or null-sinks, or a Discriminator Tap input
+@REM RTL or SpyServer Input, media file playback over virtual cables or null-sinks, or a Discriminator Tap input
 @REM
 @REM The complete options list can be seen by viewing complete_usage_options.txt
 @REM Many examples can be found in example_options.txt
@@ -20,6 +20,7 @@
 @REM Correct: set "options=-fs -N -Z"
 
 @REM set options to pass to dsd-fme
+@REM Example: set "options=-fs -i spyserver:192.168.1.10 -T -C examples\capacity_plus_chan.csv -N -Z"
 set "options= -N -Z "
 
 @REM Create Folder and Set Date Time for logs
